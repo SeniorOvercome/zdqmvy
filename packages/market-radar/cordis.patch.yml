@@ -1,0 +1,5 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+- insert:
+    - id: market-radar
+      name: '@local/market-radar'
+      config: {}

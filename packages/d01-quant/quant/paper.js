@@ -1,0 +1,438 @@
+/**
+ * Paper account — a simulated book that trades whatever the combiner says,
+ * one position per instrument, so the panel can show a live equity curve
+ * before any real account is wired up.
+ *
+ * Sizing is risk-based: each ticket risks a fixed fraction of equity
+ * (default 1%) measured against the strategy stop, and the notional is capped
+ * at a leverage limit so a tight stop cannot create an absurd position.
+ *
+ * Persistence is a single JSON file, written atomically. It is intentionally
+ * boring: no database, no migration, easy to inspect and easy to reset.
+ */
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { stateDir } from './paths.js'
+import { PERP_DEFAULTS, sizeEntry } from './portfolio.js'
+
+const STATE_DIR = stateDir()
+const STATE_FILE = path.join(STATE_DIR, 'paper.json')
+
+export const PAPER_DEFAULTS = {
+  startEquity: 100000,
+  riskPerTrade: 0.01,
+  maxLeverage: 1.5,
+  maxPositions: 6,
+  threshold: 0.24,
+  feeBps: 4,
+  slippageBps: 2,
+  fundingAware: true,
+}
+
+/** Load cost/funding settings once per tick so paper and checkpoints agree. */
+function costOf(options = {}) {
+  return {
+    feeBps: Number(options.fees?.takerBps ?? PAPER_DEFAULTS.feeBps),
+    slippageBps: Number(options.fees?.slippageBps ?? PAPER_DEFAULTS.slippageBps),
+    fundingAware: options.fees?.fundingAware ?? PAPER_DEFAULTS.fundingAware,
+  }
+}
+
+function ensureDir() {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true })
+  } catch {
+    // ignore — the write below will surface a real problem
+  }
+}
+
+function blankState(startEquity = PAPER_DEFAULTS.startEquity) {
+  const now = Date.now()
+  return {
+    version: 1,
+    createdAt: now,
+    updatedAt: now,
+    startEquity,
+    equity: startEquity,
+    cash: startEquity,
+    peakEquity: startEquity,
+    positions: {},
+    trades: [],
+    curve: [{ ts: now, equity: startEquity }],
+  }
+}
+
+export function loadState() {
+  try {
+    const raw = fs.readFileSync(STATE_FILE, 'utf8')
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || !parsed.positions) return blankState()
+    return {
+      ...blankState(),
+      ...parsed,
+      positions: parsed.positions ?? {},
+      trades: Array.isArray(parsed.trades) ? parsed.trades : [],
+      curve: Array.isArray(parsed.curve) ? parsed.curve : [],
+    }
+  } catch {
+    return blankState()
+  }
+}
+
+export function saveState(state) {
+  ensureDir()
+  const payload = { ...state, updatedAt: Date.now() }
+  const tmp = `${STATE_FILE}.tmp`
+  fs.writeFileSync(tmp, JSON.stringify(payload))
+  fs.renameSync(tmp, STATE_FILE)
+  return payload
+}
+
+export function resetState(startEquity = PAPER_DEFAULTS.startEquity) {
+  const state = blankState(Number(startEquity) > 0 ? Number(startEquity) : PAPER_DEFAULTS.startEquity)
+  saveState(state)
+  return state
+}
+
+/** Mark-to-market equity: cash is not debited, we track margin-style PnL. */
+export function equityOf(state, marks) {
+  let equity = state.equity
+  void marks
+  return equity
+}
+
+/**
+ * Close (part of) a position at `price` and book the realised PnL.
+ * Costs: entry fee + slippage were charged when the position opened, the exit
+ * fee + slippage are charged here, and accrued funding is settled with the trade.
+ */
+function closePosition(state, key, position, price, reason, ts, costs, portion = 1) {
+  const sign = position.side === 'long' ? 1 : -1
+  const ratio = Math.min(1, Math.max(0.01, portion))
+  const qty = position.qty * ratio
+  const gross = (price - position.entry) * qty * sign
+  const notional = Math.abs(price * qty)
+  const exitCost = notional * (costs.feeBps + costs.slippageBps) / 10000
+  const funding = (position.accruedFunding ?? 0) * ratio
+  const pnl = gross - exitCost + funding
+  state.equity += pnl
+  state.peakEquity = Math.max(state.peakEquity, state.equity)
+  // Full round-trip cost breakdown. Additive audit data only — it does not
+  // change the book maths above. Entry cost was charged at open (position.entryFee),
+  // exit fee + slippage and funding settle here, so the complete round-trip net
+  // PnL is gross - totalFees + funding (equivalently pnl - entryCost).
+  const entryNotional = Math.abs(position.entry * qty)
+  const entryFee = entryNotional * costs.feeBps / 10000
+  const entrySlippage = entryNotional * costs.slippageBps / 10000
+  const exitFee = notional * costs.feeBps / 10000
+  const exitSlippage = notional * costs.slippageBps / 10000
+  const totalFees = entryFee + exitFee + entrySlippage + exitSlippage
+  const trade = {
+    id: `${key}-${ts}`,
+    key,
+    label: position.label,
+    side: position.side,
+    entry: position.entry,
+    exit: price,
+    qty: Number(qty.toFixed(8)),
+    pnl: Number(pnl.toFixed(2)),
+    pnlPct: Number(((pnl / (position.entry * qty || 1)) * 100).toFixed(3)),
+    fee: Number(exitCost.toFixed(2)),
+    funding: Number(funding.toFixed(2)),
+    costs: {
+      entryFee: Number(entryFee.toFixed(2)),
+      exitFee: Number(exitFee.toFixed(2)),
+      entrySlippage: Number(entrySlippage.toFixed(2)),
+      exitSlippage: Number(exitSlippage.toFixed(2)),
+      funding: Number(funding.toFixed(2)),
+      totalFees: Number(totalFees.toFixed(2)),
+      totalCost: Number((totalFees - funding).toFixed(2)),
+      netPnL: Number((gross - totalFees + funding).toFixed(2)),
+    },
+    reason,
+    regime: position.regime,
+    conviction: position.conviction,
+    openedAt: position.openedAt,
+    closedAt: ts,
+    bars: position.bars ?? null,
+  }
+  state.trades.push(trade)
+  if (state.trades.length > 800) state.trades = state.trades.slice(-800)
+  if (ratio >= 0.999) {
+    delete state.positions[key]
+  } else {
+    position.qty = Number((position.qty - qty).toFixed(8))
+    position.notional = Number((position.qty * position.entry).toFixed(2))
+    position.accruedFunding = Number(((position.accruedFunding ?? 0) - funding).toFixed(4))
+  }
+  return trade
+}
+
+/** Force-close a single instrument (manual close, de-risk, exit policy). */
+export function closeInstrument(state, key, price, reason = 'manual', options = {}) {
+  const costs = costOf(options)
+  const position = state.positions[key]
+  if (!position) return null
+  return closePosition(state, key, position, price, reason, options.ts ?? Date.now(), costs, options.portion ?? 1)
+}
+
+/** Force-close everything at the given marks — used when a run stops with 'close'. */
+export function closeAll(state, marks = {}, reason = 'session-stop', options = {}) {
+  const costs = costOf(options)
+  const closed = []
+  for (const [key, position] of Object.entries({ ...state.positions })) {
+    const price = Number(marks[key] ?? position.lastPrice ?? position.entry)
+    const trade = closePosition(state, key, position, price, reason, options.ts ?? Date.now(), costs, 1)
+    if (trade) closed.push(trade)
+  }
+  return closed
+}
+
+/**
+ * One engine tick.
+ * updates: [{ key, label, price, high, low, atr, regime, conviction, direction }]
+ */
+export function step(state, updates, { threshold = PAPER_DEFAULTS.threshold, ts = Date.now(), fees = null, fundingAware = undefined, trail = null, sizing = null } = {}) {
+  const costs = costOf({ fees })
+  const useFunding = fundingAware ?? costs.fundingAware
+  // Trailing stop is opt-out: once a position is up `beAtR` risk units the stop
+  // moves to break-even, and past `trailAtR` it follows price at `trailR` behind.
+  // The trade-off is explicit: a tighter stop gets swept more often, but the run
+  // keeps its gains instead of round-tripping a winner into a loser.
+  const trailCfg = trail === false || trail?.enabled === false
+    ? null
+    : {
+      beAtR: Number(trail?.beAtR ?? 1) || 1,
+      trailAtR: Number(trail?.trailAtR ?? 1.6) || 1.6,
+      trailR: Number(trail?.trailR ?? 0.8) || 0.8,
+    }
+  const events = []
+  const trails = []
+  for (const update of updates) {
+    const position = state.positions[update.key]
+    if (position) {
+      // Funding settles every 8h on Binance; accruing it proportionally keeps the
+      // simulated PnL honest for positions held across a settlement window.
+      if (useFunding && Number.isFinite(update.fundingApr)) {
+        const hours = Math.max(0, (ts - (position.lastFundingAt ?? position.openedAt)) / 3600000)
+        const directional = position.side === 'long' ? 1 : -1
+        const payment = -directional * (update.fundingApr / 100) * (position.notional ?? 0) * (hours / 8760)
+        position.accruedFunding = Number(((position.accruedFunding ?? 0) + payment).toFixed(4))
+        position.lastFundingAt = ts
+      }
+      const sign = position.side === 'long' ? 1 : -1
+      const distance = Number(position.stopDistance) > 0 ? Number(position.stopDistance) : null
+      if (trailCfg && distance) {
+        const gainR = ((update.price - position.entry) * sign) / distance
+        const peakR = Math.max(position.peakR ?? 0, gainR)
+        position.peakR = Number(peakR.toFixed(3))
+        const before = position.stop
+        if (peakR >= trailCfg.trailAtR) {
+          const target = update.price - sign * trailCfg.trailR * distance
+          position.stop = sign > 0 ? Math.max(position.stop, target) : Math.min(position.stop, target)
+          position.trail = 'trail'
+        } else if (peakR >= trailCfg.beAtR) {
+          position.stop = sign > 0 ? Math.max(position.stop, position.entry) : Math.min(position.stop, position.entry)
+          position.trail = 'breakeven'
+        }
+        if (position.stop !== before) {
+          position.trailMovedAt = ts
+          trails.push({
+            key: update.key,
+            label: position.label,
+            side: position.side,
+            from: Number(before.toFixed(6)),
+            to: Number(position.stop.toFixed(6)),
+            peakR: position.peakR,
+            mode: position.trail,
+            price: update.price,
+          })
+        }
+      }
+      let exit = null
+      let reason = null
+      if (sign > 0 ? update.low <= position.stop : update.high >= position.stop) {
+        exit = position.stop
+        reason = position.trail ? `stop-${position.trail}` : 'stop'
+      } else if (sign > 0 ? update.high >= position.target1 : update.low <= position.target1) {
+        exit = position.target1
+        reason = 'target'
+      } else if (update.direction && update.direction !== position.side && update.conviction >= threshold * 1.2) {
+        exit = update.price
+        reason = 'flip'
+      }
+      if (exit !== null) {
+        events.push(closePosition(state, update.key, position, exit, reason, ts, costs))
+        continue
+      }
+      position.unrealised = Number((((update.price - position.entry) * position.qty * sign) + (position.accruedFunding ?? 0)).toFixed(2))
+      position.lastPrice = update.price
+      continue
+    }
+    if (!update.direction || update.conviction < threshold) continue
+    if (Object.keys(state.positions).length >= PAPER_DEFAULTS.maxPositions) continue
+    if (!(update.stopDistance > 0) || !Number.isFinite(update.price) || update.price <= 0) continue
+    // Risk first, then the per-symbol margin cap, then the gross cap; the tape's
+    // regime scales the risk budget before any of that (see portfolio.js).
+    const override = sizing?.overrides?.[update.key] ?? null
+    const perp = { ...PERP_DEFAULTS, ...(sizing?.perp ?? {}), ...(override?.perp ?? {}) }
+    const grossUsed = Object.values(state.positions).reduce((sum, held) => sum + Math.abs(Number(held.notional) || 0), 0)
+    const plan = sizeEntry({
+      equity: state.equity,
+      price: update.price,
+      stopDistance: update.stopDistance,
+      perp,
+      leverage: override?.leverage ?? perp.leverage ?? PAPER_DEFAULTS.maxLeverage,
+      regime: update.regime ?? null,
+      openCount: Object.keys(state.positions).length,
+      grossUsed,
+      riskPerTrade: override?.riskPerTrade ?? sizing?.riskPerTrade ?? PAPER_DEFAULTS.riskPerTrade,
+      maxPositions: PAPER_DEFAULTS.maxPositions,
+      maxLeverage: PAPER_DEFAULTS.maxLeverage,
+      // Manual / model nudges multiply the risk budget; 1 means untouched.
+      bias: (override?.bias ?? 1) * (sizing?.bias?.[update.key] ?? 1),
+      source: override ? 'override' : (sizing?.bias?.[update.key] ? 'bias' : 'auto'),
+    })
+    const qty = plan.qty
+    if (!(qty > 0)) continue
+    const sign = update.direction === 'long' ? 1 : -1
+    const notional = qty * update.price
+    // Entry cost: taker fee + slippage, charged to equity immediately.
+    const entryCost = notional * (costs.feeBps + costs.slippageBps) / 10000
+    state.equity -= entryCost
+    state.positions[update.key] = {
+      key: update.key,
+      label: update.label,
+      side: update.direction,
+      entry: update.price,
+      qty,
+      notional: Number(notional.toFixed(2)),
+      margin: Number((plan.margin ?? 0).toFixed(2)),
+      leverage: plan.leverage,
+      regimeFactor: plan.regimeFactor,
+      bias: plan.bias ?? 1,
+      planSource: plan.source ?? 'auto',
+      riskBudget: plan.riskBudget ?? null,
+      cappedBy: plan.cappedBy ?? null,
+      planExplain: plan.explain ?? null,
+      stop: update.stop,
+      target1: update.target1,
+      target2: update.target2,
+      stopDistance: update.stopDistance,
+      openedAt: ts,
+      lastFundingAt: ts,
+      accruedFunding: 0,
+      entryFee: Number(entryCost.toFixed(2)),
+      regime: update.regime,
+      conviction: update.conviction,
+      lastPrice: update.price,
+      unrealised: 0,
+      peakR: 0,
+    }
+  }
+  const markEquity = state.equity + Object.values(state.positions)
+    .reduce((sum, position) => sum + (position.unrealised ?? 0), 0)
+  state.curve.push({ ts, equity: Number(markEquity.toFixed(2)) })
+  if (state.curve.length > 2880) state.curve = state.curve.slice(-2880)
+  return { state, events, trails, equity: markEquity }
+}
+
+function sharpe(curve) {
+  if (curve.length < 12) return null
+  const returns = []
+  for (let index = 1; index < curve.length; index += 1) {
+    const prev = curve[index - 1].equity
+    const next = curve[index].equity
+    if (prev > 0) returns.push(next / prev - 1)
+  }
+  if (returns.length < 8) return null
+  const mean = returns.reduce((sum, value) => sum + value, 0) / returns.length
+  const sd = Math.sqrt(returns.reduce((sum, value) => sum + (value - mean) ** 2, 0) / returns.length)
+  if (!(sd > 0)) return null
+  // annualise on an hourly tick cadence
+  return Number(((mean / sd) * Math.sqrt(24 * 365)).toFixed(2))
+}
+
+export function summarise(state, marks = {}) {
+  const startEquity = Number(state.startEquity ?? PAPER_DEFAULTS.startEquity) || PAPER_DEFAULTS.startEquity
+  const trades = state.trades
+  const wins = trades.filter(trade => trade.pnl > 0)
+  const losses = trades.filter(trade => trade.pnl <= 0)
+  const grossWin = wins.reduce((sum, trade) => sum + trade.pnl, 0)
+  const grossLoss = Math.abs(losses.reduce((sum, trade) => sum + trade.pnl, 0))
+  const openPositions = Object.values(state.positions).map(position => ({
+    ...position,
+    lastPrice: marks[position.key] ?? position.lastPrice ?? position.entry,
+    unrealised: Number((((marks[position.key] ?? position.entry) - position.entry) * position.qty
+      * (position.side === 'long' ? 1 : -1)).toFixed(2)),
+  }))
+  const openPnl = openPositions.reduce((sum, position) => sum + position.unrealised, 0)
+  const equity = state.equity + openPnl
+  let peak = state.peakEquity
+  let maxDrawdown = 0
+  for (const point of state.curve) {
+    peak = Math.max(peak, point.equity)
+    if (peak > 0) maxDrawdown = Math.max(maxDrawdown, (peak - point.equity) / peak)
+  }
+  const byInstrument = {}
+  for (const trade of trades) {
+    const bucket = byInstrument[trade.key] ?? { trades: 0, pnl: 0, wins: 0 }
+    bucket.trades += 1
+    bucket.pnl = Number((bucket.pnl + trade.pnl).toFixed(2))
+    if (trade.pnl > 0) bucket.wins += 1
+    byInstrument[trade.key] = bucket
+  }
+  // Aggregate the additive round-trip cost breakdown recorded on each trade.
+  // Older trades (before the costs field existed) fall back to their raw fields.
+  let totalFees = 0
+  let totalSlippage = 0
+  let totalFunding = 0
+  let grossPnL = 0
+  let turnover = 0
+  for (const trade of trades) {
+    const sign = trade.side === 'long' ? 1 : -1
+    grossPnL += (trade.exit - trade.entry) * trade.qty * sign
+    turnover += Math.abs(trade.entry * trade.qty) + Math.abs(trade.exit * trade.qty)
+    if (trade.costs) {
+      totalFees += trade.costs.totalFees
+      totalSlippage += trade.costs.entrySlippage + trade.costs.exitSlippage
+      totalFunding += trade.costs.funding
+    } else {
+      totalFees += Number(trade.fee ?? 0)
+      totalFunding += Number(trade.funding ?? 0)
+    }
+  }
+  return {
+    equity: Number(equity.toFixed(2)),
+    cash: Number(state.equity.toFixed(2)),
+    startEquity,
+    pnl: Number((equity - startEquity).toFixed(2)),
+    pnlPct: Number((((equity / startEquity) - 1) * 100).toFixed(2)),
+    openPnl: Number(openPnl.toFixed(2)),
+    trades: trades.length,
+    wins: wins.length,
+    losses: losses.length,
+    winRate: trades.length ? Number(((wins.length / trades.length) * 100).toFixed(1)) : null,
+    avgWin: wins.length ? Number((grossWin / wins.length).toFixed(2)) : null,
+    avgLoss: losses.length ? Number((grossLoss / losses.length).toFixed(2)) : null,
+    profitFactor: grossLoss > 0 ? Number((grossWin / grossLoss).toFixed(2)) : null,
+    expectancy: trades.length ? Number(((grossWin - grossLoss) / trades.length).toFixed(2)) : null,
+    maxDrawdownPct: Number((maxDrawdown * 100).toFixed(2)),
+    sharpe: sharpe(state.curve),
+    openPositions,
+    byInstrument,
+    costs: trades.length ? {
+      grossPnL: Number(grossPnL.toFixed(2)),
+      totalFees: Number(totalFees.toFixed(2)),
+      totalSlippage: Number(totalSlippage.toFixed(2)),
+      totalFunding: Number(totalFunding.toFixed(2)),
+      totalCost: Number((totalFees - totalFunding).toFixed(2)),
+      netPnL: Number((grossPnL - totalFees + totalFunding).toFixed(2)),
+      turnover: Number(turnover.toFixed(2)),
+      costRatioPct: turnover > 0 ? Number(((totalFees / turnover) * 100).toFixed(2)) : null,
+    } : null,
+    curve: state.curve.slice(-240),
+    recentTrades: trades.slice(-12).reverse(),
+  }
+}

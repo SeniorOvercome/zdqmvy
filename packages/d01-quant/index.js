@@ -1,0 +1,1167 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+/**
+ * D-01 quant - Host half.
+ *
+ * Owns the trading machine: regime detection, the strategy combiner, the paper
+ * or live book, the execution trace, the run session (start / stop / goals /
+ * review), the settings store, the risk monitor and the optional LLM overlay.
+ * All state lives next to this package, so the panel can be opened, closed or
+ * reloaded without losing a run.
+ *
+ * Routes are anonymous same-origin JSON under /d01/api.
+ */
+import { snapshot as quantSnapshot, setError as setQuantError, catalogOf, lastGood, resumeIfNeeded, UNIVERSE } from './quant/engine.js'
+import { backtest as runBacktestSeries } from './quant/backtest.js'
+import { ashareBars, perpBars } from './quant/bars.js'
+import { PAPER_DEFAULTS, loadState, resetState as resetPaperState, summarise, closeAll, closeInstrument, saveState } from './quant/paper.js'
+import { capitalPlan, venueCapital } from './quant/capital.js'
+import { historyDefaults } from './quant/defaults.js'
+import { logEvent, recentEvents, venueInfo } from './quant/execution.js'
+import { getSession, start as startSession, stop as stopSession } from './quant/session.js'
+import { userStrategyInfo } from './quant/user.js'
+import { clearSecrets, isMasked, loadConfig, publicConfig, saveConfig, saveSizing, resetConfig, universeOf, secretsOf } from './quant/config.js'
+import { applySettings, positions as venuePositions, balance as venueBalance, marketOrder, test as venueTest } from './quant/venue.js'
+import {
+  applySettings as okxApplySettings,
+  balance as okxBalance,
+  instruments as okxInstruments,
+  positions as okxPositions,
+  test as okxTest,
+} from './quant/venue-okx.js'
+import { askBrainNow as brainAsk } from './quant/engine.js'
+import { llmReady } from './quant/llm.js'
+import { archiveStats, getSession as getArchivedSession, importSizingPlans, listSessions, listSizingPlans, prune, tradesOf } from './quant/archive.js'
+import { addNote, listNotes, notesSummary, removeNote, updateNote } from './quant/notes.js'
+import { exportBundle } from './quant/export.js'
+import { importBundle, inspectBundle } from './quant/importer.js'
+import { brainAudits, clearBrainAudits } from './quant/llm.js'
+import { saveStrategyFile, strategyLibrary, removeStrategyFile, strategyTemplate, toggleStrategy, setStrategyWeight } from './quant/library.js'
+import { CHANNEL_TYPES, NOTIFY_KINDS, imStatus, publicNotify, testNotify } from './quant/notify.js'
+import { bindIm } from './quant/im-channel.js'
+import { apply as coachApply, coachReady, digest, history as coachHistory, suggest as coachSuggest } from './quant/coach.js'
+import { cacheKeys, proxyInfo } from './net.js'
+import { stateDir } from './quant/paths.js'
+import { acquireLock, isLockHeld, lockStatus, releaseLock } from './quant/runtime-lock.js'
+import { createControlPlane } from './quant/agent-control.js'
+import { openAgentDb, closeAgentDb } from './quant/agent-db.js'
+import { createRequire } from 'node:module'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const BASE = '/d01/api'
+const listPlanHistory = limit => listSizingPlans(limit)
+const importPlanHistory = plans => importSizingPlans(plans)
+
+export const inject = ['webServer']
+
+const require = createRequire(import.meta.url)
+const PKG = (() => {
+  try { return require('../../package.json') } catch { return {} }
+})()
+
+// Progress of the last one-click bundle update, surfaced by `update/state`.
+let updateJob = null
+const ASSETS_DIR = join(import.meta.dirname, 'assets')
+
+// Where the free community edition lives. Kept in one place so the About card,
+// the README and the MCP capabilities all agree on the same links.
+const LINKS = {
+  repo: 'https://github.com/AeolusJack/d01-suite',
+  star: 'https://github.com/AeolusJack/d01-suite',
+  issues: 'https://github.com/AeolusJack/d01-suite/issues',
+  releases: 'https://github.com/AeolusJack/d01-suite/releases',
+  docs: 'https://github.com/AeolusJack/d01-suite#readme',
+  sponsor: {
+    chain: 'BNB Smart Chain (BEP20)',
+    asset: 'USDT',
+    address: '0xfE309e458bbd7227b41197Ea4Aa2E8BF8aEfb50F',
+    minUsdt: '0.1',
+  },
+  community: { name: '飞书交流群' },
+  assets: { feishu: `${BASE}/asset/feishu`, sponsor: `${BASE}/asset/sponsor` },
+}
+
+/** Read a JSON body for the few POST routes (notes, export, strategy files). */
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    let raw = ''
+    req.on('data', chunk => {
+      raw += chunk
+      if (raw.length > 2_000_000) {
+        reject(new Error('payload too large'))
+        req.destroy()
+      }
+    })
+    req.on('end', () => {
+      if (!raw) return resolve({})
+      try {
+        resolve(JSON.parse(raw))
+      } catch {
+        reject(new Error('invalid json body'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function paperDefaults() {
+  const config = loadConfig()
+  return {
+    startEquity: PAPER_DEFAULTS.startEquity,
+    riskPerTrade: PAPER_DEFAULTS.riskPerTrade,
+    maxLeverage: PAPER_DEFAULTS.maxLeverage,
+    maxPositions: PAPER_DEFAULTS.maxPositions,
+    threshold: { crypto: 0.24, us: 0.24, cn: 0.18 },
+    feeBps: config.fees?.takerBps ?? PAPER_DEFAULTS.feeBps,
+    slippageBps: config.fees?.slippageBps ?? PAPER_DEFAULTS.slippageBps,
+  }
+}
+
+function marksOf() {
+  const snapshot = lastGood()
+  return snapshot
+    ? Object.fromEntries(snapshot.instruments.map(item => [item.key, item.price]))
+    : {}
+}
+
+function equityNow() {
+  const state = loadState()
+  const summary = summarise(state, marksOf())
+  return { equity: summary.equity ?? state.equity, summary, state }
+}
+
+async function closePaper(keys, reason) {
+  const state = loadState()
+  const marks = marksOf()
+  const config = loadConfig()
+  const trades = []
+  if (!keys || keys.includes('all')) {
+    trades.push(...closeAll(state, marks, reason, { fees: config.fees }))
+  } else {
+    for (const key of keys) {
+      const price = marks[key] ?? state.positions[key]?.lastPrice ?? state.positions[key]?.entry
+      const trade = closeInstrument(state, key, price, reason, { fees: config.fees })
+      if (trade) trades.push(trade)
+    }
+  }
+  saveState(state)
+  for (const trade of trades) {
+    logEvent({
+      kind: 'trade',
+      action: 'close',
+      key: trade.key,
+      label: trade.label,
+      side: trade.side,
+      qty: trade.qty,
+      price: trade.exit,
+      pnl: trade.pnl,
+      fee: trade.fee,
+      funding: trade.funding,
+      status: 'filled',
+      venue: venueInfo().live ? 'binance' : 'paper',
+      reason: trade.reason,
+      note: `费用 ${trade.fee} · 资金费 ${trade.funding}`,
+    })
+    if (venueInfo().live) {
+      try {
+        await marketOrder({ symbol: trade.key, side: trade.side === 'long' ? 'SELL' : 'BUY', qty: trade.qty, reduceOnly: true })
+      } catch (error) {
+        logEvent({ kind: 'order', key: trade.key, status: 'rejected', venue: 'binance', note: String(error?.message ?? error).slice(0, 160) })
+      }
+    }
+  }
+  return trades
+}
+
+/**
+ * Local capability / entitlement contract (spec 19.1 feature gates, 24.1 local
+ * capability contract, 28.2 entitlement matrix). The community edition ships
+ * the engine + research + local import/export, and leaves every gated or
+ * commercial feature disabled. Effective entitlement is the intersection of
+ * this contract with the operator's own settings, not a permission grant.
+ */
+const CAPABILITIES = {
+  product: 'd01-quant',
+  edition: 'community',
+  schema: 'd01.capability.v1',
+  features: {
+    engine: true,
+    paper: true,
+    backtest: true,
+    replay: true,
+    brain: true,
+    local_import: true,
+    local_export: true,
+    llm_context: true,
+    live_review: false,
+    live_trading: false,
+    paid_credits: false,
+    public_market: false,
+    executable_market_strategy: false,
+    referral_rewards: false,
+    shadow_strategy: false,
+    position_lifecycle: false,
+    cost_engine: false,
+    research_lab: false,
+    agent_control: false,
+  },
+}
+
+async function runBacktest(key, limit, step, transformMode) {
+  const def = UNIVERSE.find(item => item.key === key) ?? UNIVERSE[0]
+  const config = loadConfig()
+  const bars = def.market === 'cn'
+    ? await ashareBars(def.secid ?? def.key, limit, 101)
+    : await perpBars(def.symbol, '1h', limit)
+  return buildBacktest(def, config, bars, step, transformMode)
+}
+
+function buildBacktest(def, config, bars, step, transformMode) {
+  const result = runBacktestSeries(bars, {
+    key: def.key,
+    warmup: 150,
+    // stride 1 by default: skipping bars could step over the exact bar a rule
+    // flipped on, which made replays look better than the live machine.
+    step: Math.min(6, Math.max(1, step)),
+    threshold: def.market === 'cn' ? 0.18 : 0.24,
+    chan: def.market === 'cn',
+    fees: config.fees,
+    trail: config.exitPolicy?.trail ?? null,
+    strategies: config.strategies ?? {},
+    transformMode,
+  })
+  return { ...result, symbol: def.key, market: def.market }
+}
+
+export function apply(ctx) {
+  // Hand the runtime to the IM bridge; it resolves 'dshIm' lazily on every send,
+  // so the load order between D-01 and the IM plugin does not matter.
+  bindIm(ctx)
+  // Single-writer guard (spec 15.1 / 16.4): exactly one instance may mutate the
+  // shared state directory. A second instance stays read-only and its session
+  // loop is disabled; the lock is released on dispose and on process exit.
+  ctx.effect(() => {
+    const result = acquireLock()
+    if (!result.acquired) {
+      const pid = result.holder?.pid ?? 'unknown'
+      ctx.logger?.warn?.(`[d01-quant] state dir owned by another instance (pid ${pid}); running read-only`)
+    }
+    process.once('exit', () => releaseLock())
+    return () => releaseLock()
+  }, 'd01-quant: runtime lock')
+
+  ctx.effect(() => {
+    const disposers = []
+    const endpoint = (suffix, load, method = 'GET') => {
+      disposers.push(ctx.webServer.register({
+        kind: 'exact',
+        path: `${BASE}/${suffix}`,
+        auth: 'anonymous',
+        handler: async (req, res) => {
+          try {
+            if (req.method && req.method !== method && req.method !== 'HEAD') {
+              res.statusCode = 405
+              res.end(JSON.stringify({ ok: false, error: 'method not allowed' }))
+              return
+            }
+            const url = new URL(req.url ?? '/', 'http://localhost')
+            const payload = await load(url, req)
+            res.statusCode = 200
+            res.setHeader('content-type', 'application/json; charset=utf-8')
+            res.setHeader('cache-control', 'no-store')
+            res.end(JSON.stringify(payload))
+          } catch (error) {
+            res.statusCode = 500
+            res.setHeader('content-type', 'application/json; charset=utf-8')
+            res.end(JSON.stringify({ ok: false, error: String(error?.message ?? error) }))
+          }
+        },
+      }))
+    }
+
+    endpoint('health', async () => {
+      const config = loadConfig()
+      const archived = archiveStats()
+      const session = getSession()
+      return {
+        ok: true,
+        build: 'd01-r3',
+        session: session.status,
+        runId: session.runId ?? null,
+        venue: venueInfo(),
+        config: { universe: universeOf(config).length, margin: config.margin, onStop: config.exitPolicy?.onStop, llm: { enabled: config.llm?.enabled, ready: llmReady(config), intervalMin: config.llm?.intervalMin } },
+        proxy: proxyInfo(),
+        cached: cacheKeys(),
+        universe: UNIVERSE.length,
+        storage: { state: stateDir(), archive: archived.dir },
+        archive: { enabled: archived.enabled, sessions: archived.sessions, bytes: archived.bytes, updatedAt: archived.updatedAt },
+        lock: lockStatus(),
+      }
+    })
+
+    endpoint('capabilities', async () => CAPABILITIES)
+
+  endpoint('about', async () => ({
+    ok: true,
+    product: 'd01-suite',
+    name: 'D-01 Cockpit · 量化',
+    edition: 'community',
+    version: PKG.version ?? '0.0.0',
+    schema: 'd01.about.v1',
+    links: LINKS,
+  }))
+
+  const cmpVersion = (a, b) => {
+    const pa = String(a ?? '').split('.').map(n => Number.parseInt(n, 10) || 0)
+    const pb = String(b ?? '').split('.').map(n => Number.parseInt(n, 10) || 0)
+    for (let i = 0; i < 3; i += 1) if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0)
+    return 0
+  }
+
+  // "Check again" from the About card. Prefer the host plugin manager (it knows
+  // the installed spec and its latest version); fall back to the raw manifest on
+  // GitHub for installs the manager cannot resolve. Never throws: a null latest
+  // means "could not check", which the card renders as a retry hint.
+  // One-click update: the host's own version section is hidden for a bundle
+  // installed straight from Git, so D-01 ships its own button. The reinstall
+  // disposes this plugin, so the response cannot wait for it — it starts the job
+  // and the panel polls `update/check` until the installed version moves.
+  endpoint('update/apply', async () => {
+    const manager = typeof ctx.get === 'function' ? ctx.get('pluginManager') : ctx.pluginManager
+    if (!manager || typeof manager.removeBundle !== 'function' || typeof manager.installBundle !== 'function') {
+      return { ok: false, error: 'no-plugin-manager' }
+    }
+    const installed = PKG.version ?? '0.0.0'
+    let latest = null
+    try {
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 5000)
+      const res = await fetch('https://raw.githubusercontent.com/AeolusJack/d01-suite/master/package.json', { signal: ctrl.signal })
+      clearTimeout(timer)
+      if (res.ok) latest = (await res.json())?.version ?? null
+    } catch { /* offline: fall through and reinstall from the branch */ }
+    // The raw manifest can lag behind master for a minute or two after a push;
+    // never treat an older tag as an update, or the button downgrades itself.
+    if (latest !== null && cmpVersion(latest, installed) <= 0) {
+      return { ok: true, started: false, reason: 'up-to-date', installed }
+    }
+    const spec = 'git+https://github.com/AeolusJack/d01-suite.git#master'
+    updateJob = { state: 'running', from: installed, to: latest, spec, at: Date.now(), error: null }
+    void Promise.resolve()
+      .then(async () => {
+        let removed
+        try {
+          removed = await manager.removeBundle('d01-suite')
+        } catch (error) {
+          updateJob = { ...updateJob, state: 'failed', error: String(error?.message ?? error).slice(0, 200), at: Date.now() }
+          return
+        }
+        const failed = removed?.application === 'failed' || removed?.application === 'cancelled'
+        if (failed) {
+          updateJob = { ...updateJob, state: 'failed', error: String(removed?.error?.diagnostic ?? 'remove failed'), at: Date.now() }
+          return
+        }
+        try {
+          const installedResult = await manager.installBundle(spec, { enabled: true })
+          const bad = installedResult?.application === 'failed' || installedResult?.application === 'cancelled'
+          updateJob = {
+            ...updateJob,
+            state: bad ? 'failed' : 'done',
+            error: bad ? String(installedResult?.error?.diagnostic ?? 'install failed') : null,
+            at: Date.now(),
+          }
+        } catch (error) {
+          updateJob = { ...updateJob, state: 'failed', error: String(error?.message ?? error).slice(0, 200), at: Date.now() }
+        }
+      })
+      .catch((error) => {
+        updateJob = { ...updateJob, state: 'failed', error: String(error?.message ?? error).slice(0, 200), at: Date.now() }
+      })
+    return { ok: true, started: true, from: installed, to: latest, spec }
+  }, 'POST')
+
+  endpoint('update/state', async () => ({ ok: true, job: updateJob }))
+
+  endpoint('update/check', async () => {
+    const installed = PKG.version ?? '0.0.0'
+    let latest = null
+    let source = 'plugin-manager'
+    try {
+      const manager = typeof ctx.get === 'function' ? ctx.get('pluginManager') : ctx.pluginManager
+      if (manager && typeof manager.listBundles === 'function') {
+        const list = await manager.listBundles()
+        const mine = (list ?? []).find(item => item?.name === 'd01-suite')
+        latest = mine?.latestVersion ?? null
+      }
+    } catch { /* plugin manager unavailable */ }
+    if (latest === null) {
+      source = 'github'
+      try {
+        const ctrl = new AbortController()
+        const timer = setTimeout(() => ctrl.abort(), 5000)
+        const res = await fetch('https://raw.githubusercontent.com/AeolusJack/d01-suite/master/package.json', { signal: ctrl.signal })
+        clearTimeout(timer)
+        if (res.ok) {
+          const remote = await res.json()
+          latest = remote?.version ?? null
+        }
+      } catch { /* offline */ }
+    }
+    return {
+      ok: true,
+      installed,
+      latest,
+      upToDate: latest === null ? null : cmpVersion(latest, installed) <= 0,
+      source,
+      checkedAt: Date.now(),
+    }
+  })
+
+    // Binary assets (community QR + sponsor QR) live in assets/ next to this
+    // package; served here so the About card can show them without file access.
+    const asset = (name, file) => {
+      disposers.push(ctx.webServer.register({
+        kind: 'exact',
+        path: `${BASE}/asset/${name}`,
+        auth: 'anonymous',
+        handler: async (req, res) => {
+          try {
+            const bytes = readFileSync(join(ASSETS_DIR, file))
+            res.statusCode = 200
+            res.setHeader('content-type', 'image/png')
+            res.setHeader('cache-control', 'public, max-age=86400')
+            res.end(bytes)
+          } catch {
+            res.statusCode = 404
+            res.end()
+          }
+        },
+      }))
+    }
+    asset('feishu', 'feishu-group.png')
+    asset('sponsor', 'biyapay-usdt.png')
+    // human can approve / reject / reset an external takeover from the web UI.
+    // Each request opens a short-lived control plane that re-hydrates from the
+    // SQLite lease, keeping the UI in sync with a separate MCP process.
+    const withControl = fn => {
+      const db = openAgentDb(stateDir())
+      try {
+        return fn(createControlPlane({ db }))
+      } finally {
+        closeAgentDb(db)
+      }
+    }
+    endpoint('agent', async () => withControl(plane => ({ ok: true, ...plane.status(), audit: plane.auditLog({ limit: 20 }) })))
+    endpoint('agent/approve', async () => withControl(plane => plane.approve()), 'POST')
+    endpoint('agent/reject', async () => withControl(plane => plane.reject()), 'POST')
+    endpoint('agent/reset', async () => withControl(plane => plane.reset()), 'POST')
+
+    endpoint('snapshot', async (url) => quantSnapshot({ tick: url.searchParams.get('tick') === '1' }))
+
+    endpoint('config', async (url) => {
+      const params = url.searchParams
+      const patch = {}
+      const num = value => (value === null || value === '' ? null : Number(value))
+      if (params.has('onStop')) patch.exitPolicy = { onStop: params.get('onStop') === 'close' ? 'close' : 'keep' }
+      if (params.has('margin') || params.has('leverage')) {
+        const current = loadConfig().margin
+        patch.margin = {
+          mode: params.get('margin') === 'cross' ? 'cross' : (params.get('margin') === 'isolated' ? 'isolated' : current.mode),
+          leverage: Number.isFinite(num(params.get('leverage'))) ? num(params.get('leverage')) : current.leverage,
+        }
+      }
+      if (params.has('takerBps') || params.has('slippageBps') || params.has('fundingAware')) {
+        const current = loadConfig().fees
+        patch.fees = {
+          takerBps: Number.isFinite(num(params.get('takerBps'))) ? num(params.get('takerBps')) : current.takerBps,
+          slippageBps: Number.isFinite(num(params.get('slippageBps'))) ? num(params.get('slippageBps')) : current.slippageBps,
+          fundingAware: params.has('fundingAware') ? params.get('fundingAware') === '1' : current.fundingAware,
+        }
+      }
+      if (params.has('universe')) {
+        const list = String(params.get('universe') ?? '').split(',').map(item => item.trim().toUpperCase()).filter(Boolean)
+        patch.universe = [...new Set(list)].slice(0, 40)
+      }
+      if (params.has('venue') || params.has('okxSimulated') || params.has('testnet') || params.has('liveEnabled')) {
+        const current = loadConfig().trading
+        patch.trading = {
+          ...current,
+          venue: params.get('venue') === 'binance' ? 'binance' : params.get('venue') === 'okx' ? 'okx' : current.venue,
+          testnet: params.has('testnet') ? params.get('testnet') === '1' : current.testnet,
+          liveEnabled: params.has('liveEnabled') ? params.get('liveEnabled') === '1' : current.liveEnabled,
+          okx: {
+            ...(current.okx ?? {}),
+            simulated: params.has('okxSimulated') ? params.get('okxSimulated') === '1' : (current.okx?.simulated !== false),
+          },
+        }
+      }
+      if (params.has('llmEnabled') || params.has('llmInterval') || params.has('llmBaseUrl') || params.has('llmModel') || params.has('llmKey') || params.has('llmMaxTweak')
+        || params.has('llmStyle') || params.has('llmAllowGate') || params.has('llmAllowFreeze') || params.has('llmAllowTrail') || params.has('llmMaxCalls')
+        || params.has('llmKeepAudit') || params.has('llmAuditMax')) {
+        const current = loadConfig().llm
+        patch.llm = {
+          enabled: params.has('llmEnabled') ? params.get('llmEnabled') === '1' : current.enabled,
+          intervalMin: Number.isFinite(num(params.get('llmInterval'))) ? num(params.get('llmInterval')) : current.intervalMin,
+          baseUrl: params.get('llmBaseUrl') || current.baseUrl,
+          model: params.get('llmModel') || current.model,
+          apiKey: params.get('llmKey') || current.apiKey,
+          maxTweak: Number.isFinite(num(params.get('llmMaxTweak'))) ? num(params.get('llmMaxTweak')) : current.maxTweak,
+          style: ['balanced', 'contrarian', 'trend'].includes(params.get('llmStyle')) ? params.get('llmStyle') : current.style,
+          allowGate: params.has('llmAllowGate') ? params.get('llmAllowGate') === '1' : current.allowGate,
+          allowFreeze: params.has('llmAllowFreeze') ? params.get('llmAllowFreeze') === '1' : current.allowFreeze,
+          allowTrail: params.has('llmAllowTrail') ? params.get('llmAllowTrail') === '1' : current.allowTrail,
+          maxCallsPerHour: Number.isFinite(num(params.get('llmMaxCalls'))) ? num(params.get('llmMaxCalls')) : current.maxCallsPerHour,
+          keepAudit: params.has('llmKeepAudit') ? params.get('llmKeepAudit') === '1' : current.keepAudit !== false,
+          auditMax: Number.isFinite(num(params.get('llmAuditMax'))) ? num(params.get('llmAuditMax')) : current.auditMax ?? 200,
+          maxTokens: current.maxTokens,
+          timeoutMs: current.timeoutMs,
+        }
+      }
+      if (params.has('negativeAction') || params.has('drawdownPct') || params.has('velocityPct') || params.has('fundingApr') || params.has('basisBps')) {
+        const current = loadConfig().risk.negative
+        patch.risk = {
+          ...loadConfig().risk,
+          negative: {
+            action: params.get('negativeAction') || current.action,
+            drawdownPct: Number.isFinite(num(params.get('drawdownPct'))) ? num(params.get('drawdownPct')) : current.drawdownPct,
+            velocityPct: Number.isFinite(num(params.get('velocityPct'))) ? num(params.get('velocityPct')) : current.velocityPct,
+            fundingApr: Number.isFinite(num(params.get('fundingApr'))) ? num(params.get('fundingApr')) : current.fundingApr,
+            basisBps: Number.isFinite(num(params.get('basisBps'))) ? num(params.get('basisBps')) : current.basisBps,
+          },
+        }
+      }
+      if (params.has('positiveAction') || params.has('givebackPct') || params.has('armPct')) {
+        const config = loadConfig()
+        patch.risk = {
+          ...(patch.risk ?? config.risk),
+          positive: {
+            action: params.get('positiveAction') || config.risk.positive.action,
+            givebackPct: Number.isFinite(num(params.get('givebackPct'))) ? num(params.get('givebackPct')) : config.risk.positive.givebackPct,
+            armPct: Number.isFinite(num(params.get('armPct'))) ? num(params.get('armPct')) : config.risk.positive.armPct,
+          },
+        }
+      }
+      if (params.has('archiveDir') || params.has('archiveEnabled') || params.has('archiveKeepDays')) {
+        const current = loadConfig().archive ?? {}
+        patch.archive = {
+          dir: params.has('archiveDir') ? (params.get('archiveDir') || null) : (current.dir ?? null),
+          enabled: params.has('archiveEnabled') ? params.get('archiveEnabled') === '1' : current.enabled !== false,
+          keepDays: Number.isFinite(num(params.get('archiveKeepDays'))) ? num(params.get('archiveKeepDays')) : (current.keepDays ?? 0),
+        }
+      }
+      if (params.has('capitalSource') || params.has('capitalVenue') || params.has('manualUsd') || params.has('useFraction')) {
+        const current = loadConfig().capital ?? {}
+        patch.capital = {
+          source: params.get('capitalSource') === 'venue' ? 'venue' : (params.has('capitalSource') ? 'manual' : (current.source ?? 'manual')),
+          venue: params.get('capitalVenue') === 'binance' ? 'binance' : (params.has('capitalVenue') ? 'okx' : (current.venue ?? 'okx')),
+          manualUsd: Number.isFinite(num(params.get('manualUsd'))) ? num(params.get('manualUsd')) : (current.manualUsd ?? 100000),
+          useFraction: Number.isFinite(num(params.get('useFraction'))) ? num(params.get('useFraction')) : (current.useFraction ?? 1),
+        }
+      }
+      if (params.get('reset') === '1') {
+        resetConfig()
+        logEvent({ kind: 'config', action: 'reset', status: 'ok', note: 'settings reset to defaults' })
+        return { ok: true, config: publicConfig() }
+      }
+      if (Object.keys(patch).length) {
+        saveConfig(patch)
+        logEvent({ kind: 'config', action: 'save', status: 'ok', reason: Object.keys(patch)[0] ?? 'config', note: Object.keys(patch).join(' · ') })
+      }
+      return { ok: true, config: publicConfig() }
+    })
+
+    endpoint('keys', async (url) => {
+      const params = url.searchParams
+      const current = loadConfig().trading
+      const patch = { trading: { ...current, okx: { ...(current.okx ?? {}) } } }
+      // 只接受「真的新值」：空串代表「这次没改」，掩码代表「原样回显」，都不能覆盖已存密钥。
+      const wanted = name => {
+        if (!params.has(name)) return null
+        const value = String(params.get(name) ?? '').trim()
+        if (!value || isMasked(value)) return null
+        return value
+      }
+      const key = wanted('key')
+      const secret = wanted('secret')
+      const okxKey = wanted('okxKey')
+      const okxSecret = wanted('okxSecret')
+      const okxPassphrase = wanted('okxPassphrase')
+      if (key) patch.trading.apiKey = key
+      if (secret) patch.trading.apiSecret = secret
+      if (params.has('testnet')) patch.trading.testnet = params.get('testnet') === '1'
+      if (params.has('liveEnabled')) patch.trading.liveEnabled = params.get('liveEnabled') === '1'
+      if (okxKey) patch.trading.okx.apiKey = okxKey
+      if (okxSecret) patch.trading.okx.apiSecret = okxSecret
+      if (okxPassphrase) patch.trading.okx.passphrase = okxPassphrase
+      if (params.has('okxSimulated')) patch.trading.okx.simulated = params.get('okxSimulated') === '1'
+      if (params.get('clear')) clearSecrets(params.get('clear'))
+      const touched = ['key', 'secret', 'testnet', 'liveEnabled', 'okxKey', 'okxSecret', 'okxPassphrase', 'okxSimulated']
+        .filter(name => params.has(name))
+      const applied = [key && 'bnKey', secret && 'bnSecret', okxKey && 'okxKey', okxSecret && 'okxSecret', okxPassphrase && 'okxPassphrase']
+        .filter(Boolean)
+      if (touched.length) {
+        saveConfig(patch)
+        const secrets = secretsOf()
+        logEvent({
+          kind: 'venue',
+          action: 'keys',
+          status: secrets.okxKey || secrets.key ? 'configured' : 'cleared',
+          note: applied.length ? applied.join(', ') : 'no new secret supplied',
+        })
+      }
+      return { ok: true, applied, config: publicConfig(), venue: venueInfo() }
+    })
+
+    endpoint('venue/test', async (url) => {
+      const venue = url.searchParams.get('venue') === 'binance'
+        ? 'binance'
+        : url.searchParams.get('venue') === 'okx' ? 'okx' : (venueInfo().venue ?? 'okx')
+      const result = venue === 'okx' ? await okxTest() : await venueTest()
+      logEvent({ kind: 'venue', action: 'test', status: result.ok ? 'ok' : 'error', note: `${venue}${result.ok ? ` 延迟 ${result.latencyMs}ms` : ` ${String(result.error ?? '').slice(0, 140)}`}` })
+      return result
+    })
+
+    endpoint('venue/apply', async () => {
+      const config = loadConfig()
+      const symbols = universeOf(config)
+      if ((config.trading?.venue ?? 'okx') === 'okx') {
+        const rows = await okxApplySettings(symbols, config)
+        const ok = rows.filter(row => row.ok).length
+        logEvent({ kind: 'venue', action: 'apply', status: 'ok', note: `${ok}/${rows.length} 个合约已下发 ${config.margin.leverage}x / ${config.margin.mode}（OKX）` })
+        return { ok: true, rows, margin: config.margin, venue: 'okx' }
+      }
+      const perps = symbols.filter(key => UNIVERSE.find(def => def.key === key && def.kind === 'perp'))
+      const rows = await applySettings(perps, config)
+      logEvent({ kind: 'venue', action: 'apply', status: 'ok', note: `${rows.length} 个合约已下发 ${config.margin.leverage}x / ${config.margin.mode}（币安）` })
+      return { ok: true, rows, margin: config.margin, venue: 'binance' }
+    })
+
+    endpoint('venue/positions', async (url) => {
+      const venue = url.searchParams.get('venue') ?? venueInfo().venue ?? 'okx'
+      try {
+        if (venue === 'okx') {
+          const [list, bal] = await Promise.all([okxPositions(), okxBalance()])
+          return { ok: true, venue, positions: list, balance: bal }
+        }
+        const [list, bal] = await Promise.all([venuePositions(), venueBalance()])
+        return { ok: true, venue, positions: list, balance: bal }
+      } catch (error) {
+        return { ok: false, venue, error: String(error?.message ?? error), positions: [], balance: null }
+      }
+    })
+
+    endpoint('venue/instruments', async (url) => {
+      const venue = url.searchParams.get('venue') ?? 'okx'
+      if (venue !== 'okx') return { ok: true, venue, contracts: [] }
+      const map = await okxInstruments()
+      return { ok: true, venue, count: map.size, sample: [...map.keys()].filter(id => /^(NVDA|TSLA|BTC|ETH|SPY|QQQ|SPCX)-/.test(id)).slice(0, 12) }
+    })
+
+    endpoint('session', async () => {
+      const { equity, summary } = equityNow()
+      return { session: getSession(), equity, stats: summary, venue: venueInfo(), config: publicConfig(), capital: await capitalPlan() }
+    })
+
+    endpoint('capital', async (url) => ({
+      plan: await capitalPlan({ force: url.searchParams.get('force') === '1' }),
+      venue: await venueCapital({ force: url.searchParams.get('force') === '1' }),
+    }))
+
+    endpoint('defaults', async () => ({ ...historyDefaults(), current: loadConfig().startGoals ?? null }))
+
+    endpoint('defaults/apply', async (_url, req) => {
+      const body = await readJson(req)
+      const input = body?.goals ?? body ?? {}
+      const next = {
+        profitPct: Number(input.profitPct) > 0 ? Number(input.profitPct) : null,
+        lossPct: Number(input.lossPct) > 0 ? Number(input.lossPct) : null,
+        hours: Number(input.hours) > 0 ? Number(input.hours) : null,
+        maxTrades: Number(input.maxTrades) > 0 ? Number(input.maxTrades) : null,
+      }
+      if (Object.values(next).every(value => value === null)) {
+        return { ok: false, error: '没有可用的默认值（历史样本不足，或参数为空）' }
+      }
+      const config = loadConfig()
+      const merged = {
+        profitPct: next.profitPct ?? config.startGoals?.profitPct ?? 3,
+        lossPct: next.lossPct ?? config.startGoals?.lossPct ?? 2,
+        hours: next.hours ?? config.startGoals?.hours ?? 24,
+        maxTrades: next.maxTrades ?? config.startGoals?.maxTrades ?? 40,
+      }
+      saveConfig({ startGoals: merged })
+      logEvent({ kind: 'config', action: 'apply', status: 'ok', reason: 'startGoals', note: `默认参数改为 止盈 ${merged.profitPct}% · 止损 ${merged.lossPct}% · ${merged.hours}h · ${merged.maxTrades} 笔` })
+      return { ok: true, startGoals: merged, config: publicConfig() }
+    }, 'POST')
+
+    endpoint('start', async (url) => {
+      const plan = await capitalPlan({ force: true })
+      const paper = loadState()
+      const paperStart = Number(paper.startEquity ?? PAPER_DEFAULTS.startEquity)
+      // 「按总资金做仓位」只有在账本本金就是这个数时才成立，否则 1% 会被算在旧本金上。
+      if (plan.source === 'venue' && (!(paperStart > 0) || Math.abs(paperStart - plan.equity) / plan.equity > 0.02)) {
+        resetPaperState(plan.equity)
+        logEvent({ kind: 'capital', action: 'resize', status: 'ok', note: `本金 ${paperStart} → ${plan.equity} U（${plan.note}）` })
+      }
+      const { equity } = equityNow()
+      const extreme = ['1', 'true', 'yes'].includes(String(url.searchParams.get('extreme') ?? '').toLowerCase())
+      const result = startSession({
+        profitPct: url.searchParams.get('profit'),
+        lossPct: url.searchParams.get('loss'),
+        hours: url.searchParams.get('hours'),
+        maxTrades: url.searchParams.get('trades'),
+        equity,
+        extreme,
+      })
+      const config = loadConfig()
+      if (config.margin) {
+        const symbols = universeOf(config).filter(key => UNIVERSE.find(def => def.key === key && def.kind === 'perp'))
+        applySettings(symbols, config).catch(() => null)
+      }
+      logEvent({
+        kind: 'session',
+        action: 'start',
+        status: 'running',
+        note: `${extreme ? '极端模式 · ' : ''}止盈 ${result.session?.goals?.profitPct ?? '—'}% · 止损 ${result.session?.goals?.lossPct ?? '—'}% · 周期 ${result.session?.goals?.hours ?? '—'}h · 最多 ${result.session?.goals?.maxTrades ?? '—'} 笔`,
+      })
+      return result
+    })
+
+    endpoint('stop', async (url) => {
+      const reason = url.searchParams.get('reason') ?? 'manual'
+      const config = loadConfig()
+      const { equity, state } = equityNow()
+      const result = stopSession(reason, equity)
+      // Idempotent: if the run was already stopped (e.g. a goal boundary fired,
+      // then a stale panel poll asked to stop again), do not close positions a
+      // second time and do not log a spurious session event.
+      if (result.stopped) {
+        let closed = []
+        if (config.exitPolicy?.onStop === 'close' && Object.keys(state.positions).length) {
+          closed = await closePaper(['all'], 'session-stop')
+        }
+        logEvent({ kind: 'session', action: 'stop', status: reason, note: `权益 ${Math.round(equity)} U${closed.length ? ` · 平掉 ${closed.length} 个仓位` : ''}` })
+        const snap = await quantSnapshot({ tick: false })
+        return { ...result, closed: closed.length, review: snap.review ?? null }
+      }
+      // Already stopped: surface the existing review without mutating anything.
+      const snap = await quantSnapshot({ tick: false })
+      return { ...result, closed: 0, review: snap.review ?? null, idempotent: true }
+    })
+
+    endpoint('close', async (url) => {
+      const key = url.searchParams.get('key')
+      const trades = await closePaper(key ? [key] : ['all'], 'manual-close')
+      return { ok: true, trades, stats: equityNow().summary }
+    })
+
+    endpoint('execution', async (url) => {
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? '40')))
+      return { ...recentEvents(limit), venue: venueInfo(), user: userStrategyInfo(), session: getSession().status, config: publicConfig() }
+    })
+
+    endpoint('catalog', async () => ({ strategies: catalogOf(), paper: paperDefaults() }))
+
+    // ---- archive: the long-term record used for strategy evolution ----
+    endpoint('archive', async (url) => {
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? '60')))
+      return { stats: archiveStats(), sessions: listSessions(limit) }
+    })
+
+    endpoint('archive/session', async (url) => {
+      const id = url.searchParams.get('id')
+      const session = getArchivedSession(id)
+      if (!session) return { ok: false, error: 'not found' }
+      return { ok: true, session, trades: tradesOf(new Date(session.startedAt ?? Date.now()).toISOString().slice(0, 10)) }
+    })
+
+    endpoint('archive/trades', async (url) => ({ trades: tradesOf(url.searchParams.get('day')) }))
+
+    endpoint('archive/prune', async () => prune())
+
+    endpoint('backtest', async (url) => {
+      const key = url.searchParams.get('key') ?? 'BTCUSDT'
+      const limit = Number(url.searchParams.get('limit') ?? '700')
+      const step = Number(url.searchParams.get('step') ?? '1')
+      return runBacktest(key, limit, step)
+    })
+
+    /** Shadow comparison: the same bars run normal vs reversed, on one fetch. */
+    endpoint('backtest/compare', async (url) => {
+      const key = url.searchParams.get('key') ?? 'BTCUSDT'
+      const limit = Number(url.searchParams.get('limit') ?? '700')
+      const step = Number(url.searchParams.get('step') ?? '1')
+      const def = UNIVERSE.find(item => item.key === key) ?? UNIVERSE[0]
+      const config = loadConfig()
+      const bars = def.market === 'cn'
+        ? await ashareBars(def.secid ?? def.key, limit, 101)
+        : await perpBars(def.symbol, '1h', limit)
+      const normal = buildBacktest(def, config, bars, step)
+      const reverse = buildBacktest(def, config, bars, step, 'reverse')
+      return { ok: true, symbol: normal.symbol, market: normal.market, normal, reverse }
+    })
+
+    endpoint('llm/test', async () => {
+      const snap = lastGood()
+      if (!snap) return { ok: false, error: '还没有行情快照，先刷新一次' }
+      const answer = await brainAsk('test')
+      logEvent({ kind: 'llm', action: 'test', status: answer.ok ? 'ok' : 'error', note: answer.ok ? `${answer.stance ?? answer.bias} · ${answer.tape ?? answer.note ?? ''}` : String(answer.error).slice(0, 160), latencyMs: answer.latencyMs })
+      return answer
+    })
+
+    /** The brain's last verdict plus how the cadence currently stands. */
+    endpoint('brain', async () => {
+      const snap = lastGood()
+      const config = loadConfig()
+      const llm = snap?.llm ?? null
+      return {
+        enabled: Boolean(config.llm?.enabled),
+        ready: llmReady(config),
+        intervalMin: config.llm?.intervalMin ?? 15,
+        style: config.llm?.style ?? 'balanced',
+        allowGate: config.llm?.allowGate !== false,
+        allowFreeze: config.llm?.allowFreeze !== false,
+        allowTrail: config.llm?.allowTrail !== false,
+        maxCallsPerHour: config.llm?.maxCallsPerHour ?? 6,
+        callsLastHour: llm?.callsLastHour ?? 0,
+        asked: llm?.asked ?? 0,
+        nextAt: llm?.nextAt ?? null,
+        running: (snap?.session?.status ?? 'idle') === 'running',
+        last: llm?.last ?? null,
+        error: llm?.error ?? null,
+        frozenBy: snap?.frozenBy ?? null,
+        frozenUntil: snap?.frozenUntil ?? null,
+      }
+    })
+
+    /** Ask once, outside the interval (the "think now" button). */
+    endpoint('brain/ask', async () => {
+      const answer = await brainAsk('manual')
+      return answer
+    }, 'POST')
+
+    endpoint('mode', async (url) => {
+      const mode = url.searchParams.get('set')
+      if (mode !== 'paper' && mode !== 'live') {
+        return { ok: false, error: 'set must be paper or live', venue: venueInfo() }
+      }
+      saveConfig({ trading: mode === 'live' ? { mode: 'live', liveEnabled: true } : { mode: 'paper', liveEnabled: false } })
+      logEvent({ kind: 'venue', action: 'switch', status: mode, note: 'mode changed via panel' })
+      return { ok: true, venue: venueInfo(), config: publicConfig() }
+    })
+
+    // 极端模式也存成默认值：训练样本要连贯，所以它不只是单轮的勾选。
+    endpoint('mode/extreme', async (_url, req) => {
+      const body = await readJson(req)
+      const extreme = body?.extreme === true || body?.extreme === 'true'
+      saveConfig({ mode: { extreme, extremeNote: extreme ? 'panel default' : null } })
+      logEvent({ kind: 'mode', action: extreme ? 'extreme-on' : 'extreme-off', status: extreme ? 'extreme' : 'normal', note: 'default toggled via panel' })
+      return { ok: true, config: publicConfig() }
+    }, 'POST')
+
+    endpoint('reset', async () => {
+      resetPaperState()
+      logEvent({ kind: 'paper', action: 'reset', status: 'ok', note: 'paper book reset' })
+      return { ok: true, resetAt: Date.now() }
+    })
+    // ---- sizing plan --------------------------------------------------------
+    // 仓位规划是可审计的：这里是当前生效的参数、每个标的的人为/模型覆盖，
+    // 以及历史每一次开仓的规划依据（导出后可以拿去做回放或训练）。
+    endpoint('plan', async (_url, req) => {
+      const config = loadConfig()
+      const sizing = { ...(config.sizing ?? {}) }
+      return {
+        ok: true,
+        sizing,
+        leverage: config.margin?.leverage ?? 1,
+        marginMode: config.margin?.mode ?? 'isolated',
+        riskPerTrade: sizing.riskPerTrade ?? 0.01,
+        recent: listPlanHistory(30),
+      }
+    })
+
+    endpoint('plan/apply', async (_url, req) => {
+      const body = await readJson(req)
+      const current = loadConfig()
+      const sizing = { ...(current.sizing ?? {}) }
+      const num = value => (Number.isFinite(Number(value)) ? Number(value) : undefined)
+      if (num(body?.riskPerTrade) !== undefined) sizing.riskPerTrade = Math.max(0, Math.min(0.1, num(body.riskPerTrade)))
+      if (num(body?.maxSymbolPct) !== undefined) sizing.maxSymbolPct = Math.max(0.01, Math.min(1, num(body.maxSymbolPct)))
+      if (num(body?.maxGrossPct) !== undefined) sizing.maxGrossPct = Math.max(0.1, Math.min(5, num(body.maxGrossPct)))
+      if (num(body?.minNotional) !== undefined) sizing.minNotional = Math.max(1, num(body.minNotional))
+      // 人为 / 模型给单个标的加权重（bias）或直接覆盖参数（overrides）。
+      if (body?.bias && typeof body.bias === 'object') {
+        const bias = { ...(sizing.bias ?? {}) }
+        for (const [key, value] of Object.entries(body.bias)) {
+          const n = num(value)
+          if (n === undefined) { delete bias[key]; continue }
+          const clamped = Math.max(0, Math.min(3, n))
+          if (clamped === 1) delete bias[key]
+          else bias[key] = clamped
+        }
+        sizing.bias = bias
+      }
+      if (body?.overrides && typeof body.overrides === 'object') {
+        sizing.overrides = body.overrides
+      }
+      if (body?.clearBias === true) sizing.bias = {}
+      if (body?.clearOverrides === true) sizing.overrides = {}
+      saveSizing(sizing)
+      const leverage = num(body?.leverage)
+      if (leverage !== undefined) {
+        saveConfig({ margin: { ...current.margin, leverage: Math.max(1, Math.min(20, leverage)) } })
+      }
+      logEvent({
+        kind: 'plan',
+        action: 'apply',
+        status: 'ok',
+        note: `规划参数更新：风险 ${((sizing.riskPerTrade ?? 0.01) * 100).toFixed(2)}% · 单标的 ${((sizing.maxSymbolPct ?? 0.2) * 100).toFixed(0)}% · 总敞口 ${((sizing.maxGrossPct ?? 1.5) * 100).toFixed(0)}%`,
+      })
+      return { ok: true, sizing: loadConfig().sizing, leverage: loadConfig().margin?.leverage ?? 1 }
+    }, 'POST')
+
+    endpoint('plan/history', async url => {
+      const limit = Number(url.searchParams.get('limit') ?? 200)
+      return { ok: true, plans: listPlanHistory(Number.isFinite(limit) ? limit : 200) }
+    })
+
+    endpoint('plan/export', async () => {
+      const plans = listPlanHistory(5000)
+      logEvent({ kind: 'plan', action: 'export', status: 'ok', note: `导出 ${plans.length} 条规划记录` })
+      return { ok: true, format: 'd01-sizing-plan', version: 1, exportedAt: Date.now(), plans }
+    })
+
+    endpoint('plan/import', async (_url, req) => {
+      const body = await readJson(req)
+      const plans = Array.isArray(body?.plans) ? body.plans : []
+      const result = importPlanHistory(plans)
+      logEvent({ kind: 'plan', action: 'import', status: 'ok', note: `导入 ${result.added} 条规划记录（跳过重复 ${result.skipped}）` })
+      return { ok: true, ...result }
+    }, 'POST')
+
+    // ---- operator notes ----------------------------------------------------
+    // 碎片化的复盘、判断、错误，和归档写在同一个目录（archive.dir），
+    // 导出时和历史数据一起打包，方便以后拿去做策略训练。
+    endpoint('notes', async url => {
+      const params = url.searchParams
+      return {
+        ok: true,
+        ...listNotes({
+          q: params.get('q') ?? '',
+          tag: params.get('tag') ?? '',
+          kind: params.get('kind') ?? '',
+          symbol: params.get('symbol') ?? '',
+          limit: Number(params.get('limit') ?? 200),
+        }),
+        summary: notesSummary(),
+      }
+    })
+
+    endpoint('notes/add', async (_url, req) => {
+      const body = await readJson(req)
+      const result = addNote(body)
+      if (result.ok) logEvent({ kind: 'note', action: 'add', status: 'ok', note: String(body.text ?? '').slice(0, 80) })
+      return result
+    }, 'POST')
+
+    endpoint('notes/update', async (_url, req) => {
+      const body = await readJson(req)
+      return updateNote(body.id, body)
+    }, 'POST')
+
+    endpoint('notes/remove', async (_url, req) => {
+      const body = await readJson(req)
+      const result = removeNote(body.id)
+      if (result.ok) logEvent({ kind: 'note', action: 'remove', status: 'ok', note: String(body.id) })
+      return result
+    }, 'POST')
+
+    // ---- export ------------------------------------------------------------
+    endpoint('export', async (_url, req) => {
+      const body = req.method === 'POST' ? await readJson(req) : {}
+      const kinds = Array.isArray(body.kinds) && body.kinds.length ? body.kinds : undefined
+      const result = exportBundle({ kinds, dir: body.dir ?? '' })
+      if (result.ok) {
+        logEvent({
+          kind: 'export',
+          action: 'bundle',
+          status: 'ok',
+          note: `${(result.counts?.sessions ?? 0)} 轮 · ${(result.counts?.trades ?? 0)} 笔 · ${(result.counts?.notes ?? 0)} 条笔记 → ${result.dir}`,
+        })
+      }
+      return result
+    }, 'POST')
+
+    /** Read back a folder this plugin exported (dryRun only inspects it). */
+    endpoint('import/inspect', async (url) => inspectBundle(url.searchParams.get('dir') ?? ''))
+
+    endpoint('import', async (_url, req) => {
+      const body = await readJson(req)
+      const result = importBundle(body.dir ?? '', {
+        kinds: Array.isArray(body.kinds) ? body.kinds : [],
+        mode: body.mode === 'replace' ? 'replace' : 'merge',
+        dryRun: body.dryRun === true,
+      })
+      if (result.ok && !result.dryRun) {
+        const parts = Object.entries(result.imported ?? {}).map(([kind, count]) => `${kind} ${count}`).join(' · ')
+        logEvent({
+          kind: 'import',
+          action: 'bundle',
+          status: 'ok',
+          note: `${parts || '没有可导入的数据'} ← ${result.dir}`,
+        })
+      }
+      return result
+    }, 'POST')
+
+    // ---- tape brain: the verdict trail ------------------------------------
+    endpoint('brain/audits', async (url) => {
+      const limit = Number(url.searchParams.get('limit') ?? '200')
+      const rows = brainAudits({ limit: Number.isFinite(limit) ? limit : 200 })
+      return { ok: true, total: rows.length, rows }
+    })
+
+    endpoint('brain/audits/clear', async () => {
+      const result = clearBrainAudits()
+      logEvent({ kind: 'brain', action: 'clear', status: 'ok', note: `清掉 ${result.removed} 条判断记录` })
+      return result
+    }, 'POST')
+
+    // ---- strategy library --------------------------------------------------
+    endpoint('strategies', async () => ({ ok: true, ...(await strategyLibrary()) }))
+
+    endpoint('strategies/template', async () => ({ ok: true, code: strategyTemplate() }))
+
+    endpoint('strategies/toggle', async (_url, req) => {
+      const body = await readJson(req)
+      const result = toggleStrategy(body.id, body.enabled !== false)
+      if (result.ok) logEvent({ kind: 'strategy', action: result.enabled ? 'enable' : 'disable', status: 'ok', note: String(body.id) })
+      return result
+    }, 'POST')
+
+    endpoint('strategies/weight', async (_url, req) => {
+      const body = await readJson(req)
+      return setStrategyWeight(body.id, body.weight)
+    }, 'POST')
+
+    endpoint('strategies/save', async (_url, req) => {
+      const body = await readJson(req)
+      const result = await saveStrategyFile({ filename: body.filename, code: body.code, overwrite: body.overwrite !== false })
+      logEvent({
+        kind: 'strategy',
+        action: 'save',
+        status: result.ok ? 'ok' : 'error',
+        note: `${body.filename ?? '—'}${result.ok ? ` · ${result.ids.join(', ')}` : ` · ${result.error}`}`.slice(0, 160),
+      })
+      return result
+    }, 'POST')
+
+    endpoint('strategies/remove', async (_url, req) => {
+      const body = await readJson(req)
+      const result = removeStrategyFile(body.filename)
+      if (result.ok) logEvent({ kind: 'strategy', action: 'remove', status: 'ok', note: String(body.filename) })
+      return result
+    }, 'POST')
+
+    // ---- notifications -----------------------------------------------------
+    // 打损/止盈之后必须有人知道。渠道密钥只落 config.json，读接口只给掩码。
+    endpoint('notify', async () => ({
+      ok: true,
+      ...publicNotify(),
+      types: CHANNEL_TYPES,
+      kinds: NOTIFY_KINDS,
+    }))
+
+    endpoint('notify/save', async (_url, req) => {
+      const body = await readJson(req)
+      const patch = {}
+      if (typeof body.enabled === 'boolean') patch.enabled = body.enabled
+      if (Array.isArray(body.on)) patch.on = body.on.filter(kind => NOTIFY_KINDS.includes(kind))
+      if (Number.isFinite(Number(body.quietMs))) patch.quietMs = Number(body.quietMs)
+  if (typeof body.preferIm === 'boolean') patch.preferIm = body.preferIm
+  if (typeof body.imTargetId === 'string') patch.imTargetId = body.imTargetId.slice(0, 120) || null
+      if (Array.isArray(body.channels)) {
+        patch.channels = body.channels.map((channel, index) => ({
+          id: String(channel.id ?? `ch-${index + 1}`),
+          type: CHANNEL_TYPES.includes(channel.type) ? channel.type : 'webhook',
+          name: String(channel.name ?? '').slice(0, 40),
+          url: typeof channel.url === 'string' ? channel.url.slice(0, 400) : null,
+          key: typeof channel.key === 'string' ? channel.key.slice(0, 400) : null,
+          chat: typeof channel.chat === 'string' ? channel.chat.slice(0, 60) : null,
+      targetId: typeof channel.targetId === 'string' ? channel.targetId.slice(0, 120) : null,
+          enabled: channel.enabled !== false,
+        }))
+      }
+      saveConfig({ notify: patch })
+      logEvent({ kind: 'config', action: 'notify', status: 'ok', note: `通知${patch.enabled === false ? '关闭' : '更新'} · ${(patch.channels ?? []).length} 个渠道` })
+      return { ok: true, ...publicNotify() }
+    }, 'POST')
+
+    endpoint('notify/test', async (_url, req) => {
+      const body = req.method === 'POST' ? await readJson(req) : {}
+      const result = await testNotify({ channelId: body.channelId ?? null })
+      logEvent({ kind: 'config', action: 'notify-test', status: result.ok ? 'ok' : 'error', note: (result.sent ?? []).map(item => `${item.type}:${item.ok ? 'ok' : item.error}`).join(' · ').slice(0, 160) })
+      return result
+    }, 'POST')
+
+    endpoint('notify/im', async () => {
+    const state = await imStatus()
+    return { ok: true, ...state }
+  })
+
+  // ---- coach: one bounded call before a run starts ------------------------
+    endpoint('coach', async url => {
+      const limit = Math.min(30, Math.max(1, Number(url.searchParams.get('limit') ?? '8')))
+      return { ok: true, ready: coachReady(), history: coachHistory(limit), digest: digest() }
+    })
+
+    endpoint('coach/suggest', async (_url, req) => {
+      const body = req.method === 'POST' ? await readJson(req) : {}
+      const result = await coachSuggest({ limits: body.limits ?? {} })
+      logEvent({
+        kind: 'coach',
+        action: 'suggest',
+        status: result.ok ? 'ok' : 'error',
+        note: result.ok
+          ? `${result.verdict || '已生成建议'} · 摘要 ${result.digest?.chars ?? 0} 字 · ${result.digest?.runs ?? 0} 轮`
+          : String(result.error ?? '失败').slice(0, 120),
+      })
+      return result
+    }, 'POST')
+
+    endpoint('coach/apply', async (_url, req) => {
+      const body = await readJson(req)
+      const result = coachApply(String(body.id ?? ''))
+      logEvent({ kind: 'coach', action: 'apply', status: result.ok ? 'ok' : 'error', note: `${body.id ?? '—'} · ${(result.changed ?? []).join(' / ')}`.slice(0, 200) })
+      return result
+    }, 'POST')
+
+    return () => { for (const dispose of disposers) dispose() }
+  }, 'd01-quant: routes')
+
+  // The machine only trades while a session is running; the loop itself is cheap.
+  ctx.effect(() => {
+    const loop = { timer: null, busy: false }
+    const tick = async () => {
+      if (loop.busy) return
+      if (!isLockHeld()) return          // read-only instance: never mutate
+      // Watchdog: a run the user asked for must survive a process swap, so if
+      // the intent says running but the session came back stopped, put it back
+      // before deciding the loop has nothing to do.
+      const live = getSession()
+      if (live.desired === 'running' && live.status !== 'running') resumeIfNeeded('loop-watchdog')
+      if (getSession().status !== 'running') return
+      loop.busy = true
+      try {
+        await quantSnapshot({ tick: true })
+      } catch (error) {
+        setQuantError(error)
+        ctx.logger?.warn?.(`[d01-quant] tick failed: ${error?.message ?? error}`)
+      } finally {
+        loop.busy = false
+      }
+    }
+    loop.timer = setInterval(() => { void tick() }, 60000)
+    loop.timer.unref?.()
+    return () => { if (loop.timer) clearInterval(loop.timer) }
+  }, 'd01-quant: session loop')
+}

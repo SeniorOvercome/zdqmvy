@@ -1,0 +1,1056 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+/**
+ * Quant engine — ties the data layer, the regime classifier, Chan structure and
+ * the strategy combiner into one snapshot, and drives the (paper or live) book.
+ *
+ * One snapshot answers: what phase is each market in, what do the rules think
+ * right now, why (per-rule contributions), what would the ticket look like,
+ * how is the account doing, what risk is on, and what the LLM overlay said.
+ */
+import * as bars from './bars.js'
+import { featureSet } from './indicators.js'
+import { describeRegime } from './regime.js'
+import { analyze as chanAnalyze } from './chan.js'
+import { catalog, combine, planFor } from './strategies.js'
+import { reverseDirection } from './signal-transform.js'
+import { evaluateHolding } from './holding-policy.js'
+import { summarizeDecision } from './decision.js'
+import * as paper from './paper.js'
+import { PERP_DEFAULTS, describeBook } from './portfolio.js'
+import { logDecision, logEvent, recentEvents, venueInfo } from './execution.js'
+import { userStrategies } from './user.js'
+import { buildReview, getSession, markEquity, noteOpen, noteTrade, progressOf, resume as resumeSession, saveReview, stop as stopSession, syncOpens } from './session.js'
+import { listSizingPlans, recordEquity as archiveEquity, recordSizingPlan, recordSession } from './archive.js'
+import { loadConfig, publicConfig, universeOf } from './config.js'
+import { assess as assessRisk, reaction as riskReaction } from './risk.js'
+import { brainDue, brainReady, consult as brainConsult } from './llm.js'
+import { kindOf as notifyKind, notify } from './notify.js'
+import { marketOrder } from './venue.js'
+import { marketOrder as okxMarketOrder, applySettings as okxApplySettings, test as okxTest } from './venue-okx.js'
+import { cached, json } from '../net.js'
+
+/** Instruments the engine can trade or report on. */
+export const UNIVERSE = [
+  { key: 'BTCUSDT', label: 'BTC', zh: '比特币', market: 'crypto', kind: 'perp', symbol: 'BTCUSDT' },
+  { key: 'ETHUSDT', label: 'ETH', zh: '以太坊', market: 'crypto', kind: 'perp', symbol: 'ETHUSDT' },
+  { key: 'NVDAUSDT', label: 'NVDA', zh: '英伟达', market: 'us', kind: 'perp', symbol: 'NVDAUSDT' },
+  { key: 'TSLAUSDT', label: 'TSLA', zh: '特斯拉', market: 'us', kind: 'perp', symbol: 'TSLAUSDT' },
+  { key: 'SPCXUSDT', label: 'SPCX', zh: 'SpaceX', market: 'us', kind: 'perp', symbol: 'SPCXUSDT' },
+  { key: 'AAPLUSDT', label: 'AAPL', zh: '苹果', market: 'us', kind: 'perp', symbol: 'AAPLUSDT' },
+  { key: 'METAUSDT', label: 'META', zh: 'Meta', market: 'us', kind: 'perp', symbol: 'METAUSDT' },
+  { key: 'MUUSDT', label: 'MU', zh: '美光', market: 'us', kind: 'perp', symbol: 'MUUSDT' },
+  { key: 'MSFTUSDT', label: 'MSFT', zh: '微软', market: 'us', kind: 'perp', symbol: 'MSFTUSDT' },
+  { key: 'GOOGLUSDT', label: 'GOOGL', zh: '谷歌', market: 'us', kind: 'perp', symbol: 'GOOGLUSDT' },
+  { key: 'AMZNUSDT', label: 'AMZN', zh: '亚马逊', market: 'us', kind: 'perp', symbol: 'AMZNUSDT' },
+  { key: 'AMDUSDT', label: 'AMD', zh: '超威半导体', market: 'us', kind: 'perp', symbol: 'AMDUSDT' },
+  { key: 'AVGOUSDT', label: 'AVGO', zh: '博通', market: 'us', kind: 'perp', symbol: 'AVGOUSDT' },
+  { key: 'PLTRUSDT', label: 'PLTR', zh: 'Palantir', market: 'us', kind: 'perp', symbol: 'PLTRUSDT' },
+  { key: 'COINUSDT', label: 'COIN', zh: 'Coinbase', market: 'us', kind: 'perp', symbol: 'COINUSDT' },
+  { key: 'MSTRUSDT', label: 'MSTR', zh: 'Strategy', market: 'us', kind: 'perp', symbol: 'MSTRUSDT' },
+  { key: 'SPYUSDT', label: 'SPY', zh: '标普500ETF', market: 'us', kind: 'perp', symbol: 'SPYUSDT' },
+  { key: 'QQQUSDT', label: 'QQQ', zh: '纳指100ETF', market: 'us', kind: 'perp', symbol: 'QQQUSDT' },
+  { key: '600519', label: '600519', zh: '贵州茅台', market: 'cn', kind: 'stock', secid: '1.600519' },
+  { key: '300750', label: '300750', zh: '宁德时代', market: 'cn', kind: 'stock', secid: '0.300750' },
+  { key: '000001', label: '000001', zh: '平安银行', market: 'cn', kind: 'stock', secid: '0.000001' },
+  { key: 'SH000001', label: 'SH', zh: '上证指数', market: 'cn', kind: 'index', secid: '1.000001' },
+]
+
+/**
+ * Resolve any pool symbol to an instrument definition, so the panel can add
+ * contracts that are not in the curated list. USDT perps are derived by
+ * stripping the quote; 6-digit codes and SH/SZ prefixed codes are A-shares.
+ */
+export function defOf(key) {
+  const wanted = String(key ?? '').trim().toUpperCase()
+  const known = UNIVERSE.find(def => def.key === wanted)
+  if (known) return known
+  if (/^[A-Z0-9]{2,15}USDT$/.test(wanted)) {
+    const base = wanted.slice(0, -4)
+    return { key: wanted, label: base, zh: base, market: 'crypto', kind: 'perp', symbol: wanted }
+  }
+  const cnMatch = wanted.match(/^(SH|SZ)?(\d{6})$/)
+  if (cnMatch) {
+    const prefix = cnMatch[1] ?? (String(cnMatch[2]).startsWith('6') ? 'SH' : 'SZ')
+    const code = cnMatch[2]
+    return {
+      key: wanted,
+      label: code,
+      zh: code,
+      market: 'cn',
+      kind: 'stock',
+      secid: `${prefix === 'SH' ? '1' : '0'}.${code}`,
+    }
+  }
+  return null
+}
+
+const FAST_INTERVAL = '1h'
+const SLOW_INTERVAL = '1d'
+const FAST_LIMIT = 300
+const SLOW_LIMIT = 150
+
+/**
+ * Brain state: the last verdict (applied on the next tick), when it was asked,
+ * how many times in the last hour (the cost cap), and the last error.
+ */
+const llmState = { lastAt: 0, last: null, error: null, calls: [], asked: 0 }
+/** A brain freeze is shorter than a risk freeze: it is a 20-minute "wait and see". */
+const BRAIN_FREEZE_MS = 20 * 60 * 1000
+let brainFrozenUntil = 0
+// A reasoning model can take one to two minutes; that must never sit inside the
+// tick, or a stop-loss would go unchecked for the whole call.
+let brainBusy = false
+// De-dupes the holding-policy deadline warning: one push per position+deadline.
+const warnedHolds = new Map()
+
+/**
+ * The brain may lean on the trailing stop, never replace it: tighter when the
+ * tape is crowded and fragile (protect the gain), looser when the trend is
+ * smooth (do not get shaken out by noise). Multipliers stay inside ±30%.
+ */
+function scaleTrail(trail, bias) {
+  if (!trail || !trail.enabled) return trail
+  if (bias === 'tighten') {
+    return { ...trail, beAtR: Number((trail.beAtR * 0.85).toFixed(2)), trailAtR: Number((trail.trailAtR * 0.85).toFixed(2)), trailR: Number((trail.trailR * 0.75).toFixed(2)) }
+  }
+  if (bias === 'loosen') {
+    return { ...trail, beAtR: Number((trail.beAtR * 1.15).toFixed(2)), trailAtR: Number((trail.trailAtR * 1.15).toFixed(2)), trailR: Number((trail.trailR * 1.3).toFixed(2)) }
+  }
+  return trail
+}
+
+/** Risk actions cool down so a persistent drawdown cannot drain the book tick by tick. */
+const RISK_COOLDOWN_MS = 20 * 60 * 1000
+let riskActionAt = 0
+
+/**
+ * A freeze stops *opening* new positions while leaving the open book managed by
+ * its own stops and targets. It is the answer to "one trigger should not end my
+ * run": risk can still cut exposure without killing the session.
+ */
+const FREEZE_MS = 45 * 60 * 1000
+let frozenUntil = 0
+
+/** Funding / crowding inputs for the derivatives strategies. */
+async function derivatives() {
+  return cached('q.deriv', 45000, async () => {
+    const [premiums, ...ratioRows] = await Promise.all([
+      json('https://fapi.binance.com/fapi/v1/premiumIndex', { useProxy: true, timeout: 12000 }).catch(() => []),
+      ...['BTCUSDT', 'ETHUSDT'].map(symbol => json(
+        `https://futures/data/globalLongShortAccountRatio?symbol=${symbol}&period=1h&limit=1`,
+        { useProxy: true, timeout: 12000 },
+      ).catch(() => [])),
+    ])
+    const funding = new Map()
+    const premium = new Map()
+    for (const row of Array.isArray(premiums) ? premiums : []) {
+      const rate = Number(row?.lastFundingRate)
+      if (row?.symbol && Number.isFinite(rate)) funding.set(row.symbol, rate * 3 * 365 * 100)
+      const mark = Number(row?.markPrice)
+      const index = Number(row?.indexPrice)
+      if (row?.symbol && mark > 0 && index > 0) premium.set(row.symbol, Number((((mark - index) / index) * 10000).toFixed(2)))
+    }
+    const ratio = new Map()
+    ;['BTCUSDT', 'ETHUSDT'].forEach((symbol, index) => {
+      const rows = ratioRows[index]
+      const row = Array.isArray(rows) && rows.length ? rows[rows.length - 1] : null
+      const value = Number(row?.longAccount)
+      if (Number.isFinite(value)) ratio.set(symbol, value)
+    })
+    return { funding, ratio, premium }
+  })
+}
+
+async function barsFor(def) {
+  if (def.market === 'cn') {
+    const [fast, slow] = await Promise.all([
+      bars.ashareBars(def.secid, FAST_LIMIT, 60),
+      bars.ashareBars(def.secid, SLOW_LIMIT, 101),
+    ])
+    return { fast, slow }
+  }
+  const [fast, slow] = await Promise.all([
+    bars.perpBars(def.symbol, FAST_INTERVAL, FAST_LIMIT),
+    bars.perpBars(def.symbol, SLOW_INTERVAL, SLOW_LIMIT),
+  ])
+  return { fast, slow }
+}
+
+function sparkline(candles, count = 48) {
+  return candles.slice(-count).map(candle => Number(candle[4].toFixed(6)))
+}
+
+/**
+ * Evaluate one instrument. Returns a compact, UI-ready record plus the fields
+ * the paper account needs to size a ticket.
+ */
+export async function evaluate(def, deriv, extra = [], overlay = null, tuning = null) {
+  const clock = () => (globalThis.performance?.now?.() ?? Date.now())
+  const t0 = clock()
+  const { fast, slow } = await barsFor(def)
+  const tBars = clock()
+  if (!fast || fast.length < 40) throw new Error(`not enough bars for ${def.key}`)
+  const features = featureSet(fast)
+  const tFeatures = clock()
+  const extras = (() => {
+    if (def.market === 'cn') return undefined
+    const apr = deriv.funding.get(def.symbol)
+    const longRatio = deriv.ratio.get(def.symbol)
+    const premiumBps = deriv.premium?.get(def.symbol)
+    if (apr === undefined && longRatio === undefined && premiumBps === undefined) return undefined
+    return { fundingApr: apr ?? null, longRatio: longRatio ?? null, premiumBps: premiumBps ?? null, pricePct: features.ret24 ?? 0 }
+  })()
+  const regime = describeRegime(fast, slow, { breadth: null }, def.key)
+  const tRegime = clock()
+  const chan = def.market === 'cn' ? chanAnalyze(fast) : undefined
+  const tChan = clock()
+  const threshold = (def.market === 'cn' ? 0.18 : 0.24) * (1 + (Number(overlay?.gateTweak) || 0))
+  const combined = combine({ features, candles: fast, regime, extras, chan }, {
+    threshold,
+    extra,
+    disabled: tuning?.disabled ?? [],
+    weights: tuning?.weights ?? {},
+  })
+  // LLM overlay: a bounded nudge plus an optional veto, never a size change.
+  const adjust = overlay?.adjust?.[def.key] ?? 0
+  const vetoed = Array.isArray(overlay?.veto) && overlay.veto.includes(def.key)
+  const net = vetoed ? 0 : Number((combined.net + adjust).toFixed(4))
+  const direction = vetoed ? 'flat' : net >= threshold ? 'long' : net <= -threshold ? 'short' : 'flat'
+  const shaped = { ...combined, net, direction, baseNet: combined.net, llmAdjust: adjust || null, vetoed }
+  const plan = planFor(shaped, { price: features.price, atrValue: features.atr })
+  const reference = plan ?? (Math.abs(net) >= 0.02
+    ? planFor({ net, direction: net > 0 ? 'long' : 'short' }, { price: features.price, atrValue: features.atr })
+    : null)
+  const tCombine = clock()
+  const lastSlow = slow?.[slow.length - 1] ?? null
+  return {
+    key: def.key,
+    label: def.label,
+    zh: def.zh,
+    market: def.market,
+    kind: def.kind,
+    price: features.price,
+    pct24: (() => {
+      if (def.market === 'cn') {
+        const prev = fast[fast.length - 2]
+        return prev && prev[4] ? Number((((features.price / prev[4]) - 1) * 100).toFixed(2)) : null
+      }
+      const prev = fast[fast.length - 25] ?? fast[0]
+      return prev && prev[4] ? Number((((features.price / prev[4]) - 1) * 100).toFixed(2)) : null
+    })(),
+    regime,
+    features: {
+      rsi: features.rsi,
+      adx: features.adx,
+      atrPct: features.atrPct,
+      atr: features.atr,
+      ema20: features.ema20,
+      ema50: features.ema50,
+      ret6: features.ret6,
+      ret24: features.ret24,
+      widthPctile: features.widthPctile,
+      atrPctile: features.atrPctile,
+    },
+    extras: extras ?? null,
+    signal: {
+      net,
+      baseNet: combined.net,
+      direction,
+      conviction: Math.abs(net),
+      llmAdjust: adjust || null,
+      vetoed,
+      contributions: combined.contributions.slice(0, 5),
+      affinity: combined.affinity,
+    },
+    plan,
+    reference,
+    chan: chan ? {
+      trend: chan.trend,
+      points: chan.points.slice(-3).map(point => ({
+        type: point.type, index: point.index, price: point.price, ts: point.ts, note: point.note ?? null,
+      })),
+      centers: chan.centers.slice(-2).map(center => ({
+        zg: center.zg, zd: center.zd, startIndex: center.startIndex, endIndex: center.endIndex,
+      })),
+    } : null,
+    spark: sparkline(fast),
+    lastBar: (() => {
+      const bar = fast[fast.length - 1]
+      return bar ? { ts: bar[0], open: bar[1], high: bar[2], low: bar[3], close: bar[4], volume: bar[5] } : null
+    })(),
+    slow: lastSlow ? { close: lastSlow[4], ts: lastSlow[0] } : null,
+    latency: {
+      totalMs: Number((tCombine - t0).toFixed(1)),
+      stages: {
+        bars: Number((tBars - t0).toFixed(1)),
+        features: Number((tFeatures - tBars).toFixed(1)),
+        regime: Number((tRegime - tFeatures).toFixed(1)),
+        chan: Number((tChan - tRegime).toFixed(1)),
+        combine: Number((tCombine - tChan).toFixed(1)),
+      },
+    },
+    updatedAt: Date.now(),
+  }
+}
+
+let lastSnapshot = null
+let lastError = null
+
+/** Log label: the real venue once armed, otherwise the paper book. */
+function venueLabel() {
+  const info = venueInfo()
+  return info.live ? info.venue : 'paper'
+}
+
+/**
+ * Push one closed trade to the user's phone.
+ *
+ * Fire-and-forget on purpose: a broken webhook must never delay or block a tick,
+ * and the engine's own log stays the source of truth. Dedupe lives in notify.js.
+ */
+function pushTradeNotice(event) {
+  const kind = notifyKind(event?.reason)
+  if (!kind) return
+  const pnl = Number(event.pnl ?? 0)
+  const side = event.side === 'long' ? '多' : '空'
+  const head = {
+    'stop-loss': '止损触发',
+    'take-profit': '止盈达成',
+    trail: '移动止损出场',
+    'session-stop': '会话停止',
+  }[kind] ?? '成交'
+  const title = `D-01 ${head} · ${event.label ?? event.key}`
+  const body = [
+    `${side} ${Number(event.qty ?? 0).toFixed(4)} @ ${event.exit}`,
+    `盈亏 ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} U`,
+    `原因 ${event.reason}`,
+  ].join('\n')
+  void notify({ title, body, kind, key: `${event.key}:${event.reason}` }).catch(() => null)
+}
+
+/** Mirror a paper action onto the live venue when live trading is armed. */
+async function mirrorOrder({ position, side, qty, reduceOnly, reason }) {
+  const info = venueInfo()
+  if (!info.live) return null
+  const venue = info.venue
+  // The book is sized from paper equity, which can be far larger than a real
+  // account. Refuse anything above the per-order notional cap instead of
+  // letting the exchange reject it later with an unreadable error.
+  const price = Number(position.lastPrice ?? position.entry ?? 0)
+  const notional = Number((Number(qty) * price).toFixed(2))
+  const cap = Number(info.maxNotionalUsd ?? 0)
+  if (!reduceOnly && cap > 0 && notional > cap) {
+    logEvent({
+      kind: 'order',
+      key: position.key,
+      label: position.label,
+      side,
+      qty,
+      price,
+      notional,
+      cap,
+      status: 'rejected',
+      venue,
+      reason,
+      error: `单笔名义额 ${notional} U 超过上限 ${cap} U —— 实盘请把本金改成「跟实盘权益」，或调高 trading.maxNotionalUsd`,
+    })
+    return null
+  }
+  try {
+    const order = venue === 'okx'
+      ? await okxMarketOrder({ key: position.key, side, qty, reduceOnly })
+      : await marketOrder({ symbol: position.key, side, qty, reduceOnly })
+    logEvent({ kind: 'order', key: position.key, label: position.label, side, qty, price: position.lastPrice ?? position.entry, status: order?.ok === false ? 'rejected' : 'sent', venue, reason, orderId: order?.orderId ?? null, error: order?.error ?? null })
+    return order
+  } catch (error) {
+    logEvent({ kind: 'order', key: position.key, label: position.label, side, qty, status: 'rejected', venue, reason, error: String(error?.message ?? error) })
+    return null
+  }
+}
+
+/** Close everything (paper + live) — used by the exit policy on stop. */
+async function closeEverything(state, marks, config, reason, ts) {
+  const closed = paper.closeAll(state, marks, reason, { fees: config.fees, ts })
+  for (const trade of closed) {
+    logEvent({
+      kind: 'trade',
+      action: 'close',
+      key: trade.key,
+      label: trade.label,
+      side: trade.side,
+      qty: trade.qty,
+      price: trade.exit,
+      pnl: trade.pnl,
+      fee: trade.fee,
+      funding: trade.funding,
+      status: 'filled',
+      venue: venueLabel(),
+      reason,
+      note: `${reason} · 费用 ${trade.fee} · 资金费 ${trade.funding}`,
+    })
+    await mirrorOrder({ position: { key: trade.key, label: trade.label, lastPrice: trade.exit }, side: trade.side === 'long' ? 'SELL' : 'BUY', qty: trade.qty, reduceOnly: true, reason })
+  }
+  paper.saveState(state)
+  return closed
+}
+
+/**
+ * Tick serialisation.
+ *
+ * Every panel polls `/d01/api/snapshot?tick=1`, and the plugin also has its own
+ * 60s loop — so two ticks used to run at the same time. Both read the same
+ * paper book and the same session file, then both wrote them back: the loser's
+ * writes vanished (the closed-trade counter kept snapping back to 0) and the
+ * winner's exits were logged twice. Ticks now queue: a caller that arrives
+ * while one is running waits for it instead of starting a second one.
+ */
+let tickChain = Promise.resolve()
+let lastTickDoneAt = 0
+let lastTickStartedAt = 0
+const MIN_TICK_GAP_MS = 1500
+
+function queued(work) {
+  const run = () => work()
+  const next = tickChain.then(run, run)
+  tickChain = next.then(() => undefined, () => undefined)
+  return next
+}
+
+/** Full snapshot for the panel; also ticks the book and applies risk reactions. */
+export function snapshot({ tick = false } = {}) {
+  // Every snapshot — tick or not — queues behind the same serialisation point.
+  // A manual stop (tick:false) and the panel's tick:true poll must never race:
+  // otherwise an in-flight tick could still open a position after the run has
+  // already been stopped. The 60s loop and every poll collapse into one tick per
+  // gap; a non-tick read still waits for any tick in flight, then returns fresh.
+  return queued(async () => {
+    if (tick && lastSnapshot && Date.now() - lastTickDoneAt < MIN_TICK_GAP_MS && Date.now() - lastTickStartedAt < MIN_TICK_GAP_MS) {
+      return lastSnapshot
+    }
+    lastTickStartedAt = Date.now()
+    try {
+      return await buildSnapshot({ tick })
+    } finally {
+      lastTickDoneAt = Date.now()
+    }
+  })
+}
+
+async function buildSnapshot({ tick = false } = {}) {
+  const startedAt = globalThis.performance?.now?.() ?? Date.now()
+  const config = loadConfig()
+  const active = universeOf(config)
+  const defs = active.map(defOf).filter(Boolean)
+  const deriv = await derivatives().catch(() => ({ funding: new Map(), ratio: new Map(), premium: new Map() }))
+  const user = await userStrategies().catch(() => ({ list: [], error: 'user strategies failed to load' }))
+
+  // ---- the brain's last verdict, applied to this evaluation ---------------
+  // A fresh answer lands at the end of a tick and takes effect on the next one,
+  // so a slow model call can never block the trading loop.
+  const overlay = llmState.last
+
+  const settled = await Promise.allSettled(defs.map(def => evaluate(def, deriv, user.list, overlay, config.strategies)))
+  const instruments = []
+  const failures = []
+  settled.forEach((result, index) => {
+    if (result.status === 'fulfilled') instruments.push(result.value)
+    else failures.push({ key: defs[index].key, error: String(result.reason?.message ?? result.reason) })
+  })
+
+  const state = paper.loadState()
+  let current = state
+  // `paper.step` mutates the book in place and hands the same object back, so
+  // comparing the result against `state` always says "nothing new" — every
+  // entry went unlogged and 已开仓 stayed at 0. Snapshot the keys first.
+  const beforeKeys = new Set(Object.keys(state.positions ?? {}))
+  let events = []
+  const sessionBefore = getSession()
+  const marks = Object.fromEntries(instruments.map(item => [item.key, item.price]))
+  let risk = null
+
+  // The evaluate phase above can take seconds (network bars), so the run may
+  // have been stopped while it ran. Re-read the session right before any
+  // mutation: a tick that began while running must not open positions, apply
+  // risk actions, fire the brain or write a review after the run is stopped.
+  const live = getSession().status === 'running'
+
+  // Strategy transform (spec 21.1): `reverse` flips entry direction only; the
+  // exits, holds and risk guards authored into the strategy still apply.
+  const transformMode = config.strategy_runtime?.transform_mode === 'reverse' ? 'reverse' : 'normal'
+
+  if (tick && live && instruments.length) {
+    const frozen = Date.now() < frozenUntil || Date.now() < brainFrozenUntil
+    const updates = instruments
+      .filter(item => item.kind !== 'index' && item.market !== 'cn')
+      .map(item => {
+        const raw = item.signal.direction
+        // `flat` is not an entry, so it stays out of the book either way; a
+        // reversed run only flips actual entries (long ↔ short).
+        const direction = raw === 'flat' ? null : (transformMode === 'reverse' ? reverseDirection(raw) : raw)
+        return {
+          key: item.key,
+          label: item.label,
+          price: item.price,
+          high: item.lastBar?.high ?? item.price,
+          low: item.lastBar?.low ?? item.price,
+          atr: item.features.atr,
+          regime: item.regime.id,
+          conviction: item.signal.conviction,
+          // While frozen the engine keeps managing open positions but takes no new
+          // entries: dropping `direction` is enough, paper.step only opens on it.
+          direction: frozen ? null : direction,
+          stopDistance: item.plan ? Math.abs(item.plan.entry - item.plan.stop) : null,
+          stop: item.plan?.stop ?? null,
+          target1: item.plan?.target1 ?? null,
+          target2: item.plan?.target2 ?? null,
+          fundingApr: item.extras?.fundingApr ?? null,
+        }
+      })
+    const sizing = {
+      perp: {
+        ...PERP_DEFAULTS,
+        ...(config.sizing ?? {}),
+        leverage: Number(config.margin?.leverage ?? 1),
+      },
+      riskPerTrade: Number(config.sizing?.riskPerTrade ?? paper.PAPER_DEFAULTS.riskPerTrade),
+      overrides: config.sizing?.overrides ?? null,
+      bias: config.sizing?.bias ?? null,
+    }
+    const result = paper.step(state, updates, { fees: config.fees, trail: scaleTrail(config.exitPolicy?.trail ?? null, overlay?.trailBias), sizing })
+    events = result.events
+    current = result.state
+    paper.saveState(current)
+    for (const trail of result.trails ?? []) {
+      logEvent({
+        kind: 'trail',
+        action: trail.mode === 'breakeven' ? 'breakeven' : 'trail',
+        key: trail.key,
+        label: trail.label,
+        side: trail.side,
+        price: trail.to,
+        status: 'moved',
+        venue: venueLabel(),
+        note: `止损 ${trail.from} → ${trail.to}（浮盈 ${trail.peakR}R）`,
+      })
+    }
+    const opened = Object.keys(current.positions).filter(key => !beforeKeys.has(key))
+    for (const key of opened) {
+      const position = current.positions[key]
+      logEvent({
+        kind: 'trade',
+        action: 'open',
+        key,
+        label: position.label,
+        side: position.side,
+        qty: Number(position.qty.toFixed(6)),
+        price: position.entry,
+        stop: position.stop,
+        target: position.target1,
+        fee: position.entryFee,
+        status: 'filled',
+        venue: venueLabel(),
+        reason: position.regime ? `regime:${position.regime}` : null,
+        note: `成本 ${position.entryFee} U`,
+        latencyMs: Math.round(Number(instruments.find(item => item.key === key)?.latency?.totalMs ?? 0)),
+      })
+      try {
+        recordSizingPlan({
+          ts,
+          key,
+          label: position.label,
+          side: position.side,
+          equity: Number(state.equity.toFixed(2)),
+          price: position.entry,
+          qty: position.qty,
+          notional: position.notional,
+          margin: position.margin,
+          leverage: position.leverage,
+          regime: position.regime ?? null,
+          regimeFactor: position.regimeFactor ?? null,
+          bias: position.bias ?? 1,
+          source: position.planSource ?? 'auto',
+          riskBudget: position.riskBudget ?? null,
+          cappedBy: position.cappedBy ?? null,
+          explain: position.planExplain ?? null,
+          stop: position.stop ?? null,
+          takeProfit: position.target1 ?? null,
+        })
+      } catch { /* history is best effort */ }
+      await mirrorOrder({ position, side: position.side === 'long' ? 'BUY' : 'SELL', qty: position.qty, reduceOnly: false, reason: 'entry' })
+      noteOpen()
+    }
+    for (const event of events) {
+      if (!event || !event.key) continue
+      noteTrade()
+      logEvent({
+        kind: 'trade',
+        action: 'close',
+        key: event.key,
+        label: event.label,
+        side: event.side,
+        qty: Number((event.qty ?? 0).toFixed(6)),
+        price: event.exit,
+        pnl: event.pnl,
+        fee: event.fee,
+        funding: event.funding,
+        status: 'filled',
+        venue: venueLabel(),
+        reason: event.reason,
+        note: `费用 ${event.fee} · 资金费 ${event.funding}`,
+      })
+      await mirrorOrder({ position: { key: event.key, label: event.label, lastPrice: event.exit }, side: event.side === 'long' ? 'SELL' : 'BUY', qty: event.qty, reduceOnly: true, reason: event.reason })
+      void pushTradeNotice(event)
+    }
+    const seen = new Map()
+    for (const entry of recentEvents(160).events) {
+      if (!entry.key || entry.kind !== 'decision') continue
+      if ((seen.get(entry.key) ?? 0) < entry.ts) seen.set(entry.key, entry.ts)
+    }
+    for (const item of instruments) {
+      if (item.kind === 'index') continue
+      if (item.market === 'cn') {
+        if (item.signal.direction === 'flat') continue
+        const lastAt = seen.get(item.key) ?? 0
+        if (Date.now() - lastAt < 30 * 60 * 1000) continue
+        logDecision({ key: item.key, label: item.label, action: 'pick', status: 'analysis-only', conviction: item.signal.conviction, reason: `A股仅分析选股 · net ${item.signal.net}` })
+        continue
+      }
+      const gate = item.market === 'cn' ? 0.18 : 0.24
+      if (item.signal.direction !== 'flat') continue
+      if (item.signal.conviction < gate - 0.06) continue
+      const lastAt = seen.get(item.key) ?? 0
+      if (Date.now() - lastAt < 10 * 60 * 1000) continue
+      logDecision({ key: item.key, label: item.label, action: 'watch', status: 'near-threshold', conviction: item.signal.conviction, threshold: gate, reason: `net ${item.signal.net}` })
+    }
+  }
+
+  // ---- holding policy (spec 21.3): hard deadline + pre-deadline warning ------
+  // A position that outlives its configured max hold is force-closed on the
+  // next live tick. Shortly before the deadline the operator gets one
+  // out-of-band warning (IM / webhook) so they can intervene; if nothing
+  // intervenes, the forced close stands.
+  if (tick && live) {
+    const holdingPolicy = config.strategy_runtime?.holding_policy
+    const hp = evaluateHolding(Object.values(current.positions ?? {}), holdingPolicy, Date.now())
+    for (const item of hp.warn) {
+      if (warnedHolds.get(item.key) === item.deadline) continue
+      warnedHolds.set(item.key, item.deadline)
+      const capMinutes = Math.round((Number(holdingPolicy?.max_hold_ms) ?? 0) / 60000)
+      void notify({
+        title: `D-01 持仓即将到期 · ${item.label}`,
+        body: [
+          `${item.key} 距强平时限还剩 ${Math.max(1, Math.round(item.remainingMs / 60000))} 分钟（持有上限 ${capMinutes} 分钟）。`,
+          '如需继续持有，请在到期前人工干预；否则将按市价强制平仓。',
+        ].join('\n'),
+        kind: 'deadline-warning',
+        key: `deadline:${item.key}`,
+      }).catch(() => null)
+    }
+    for (const item of hp.close) {
+      const price = marks[item.key] ?? current.positions[item.key]?.lastPrice ?? current.positions[item.key]?.entry
+      const trade = paper.closeInstrument(current, item.key, price, 'deadline', { fees: config.fees })
+      if (!trade) continue
+      paper.saveState(current)
+      warnedHolds.delete(item.key)
+      logEvent({
+        kind: 'trade',
+        action: 'close',
+        key: trade.key,
+        label: trade.label,
+        side: trade.side,
+        qty: Number((trade.qty ?? 0).toFixed(6)),
+        price: trade.exit,
+        pnl: trade.pnl,
+        fee: trade.fee,
+        funding: trade.funding,
+        status: 'filled',
+        venue: venueLabel(),
+        reason: 'deadline',
+        note: `持仓到期强平 · 持有 ${Math.round(item.heldMs / 60000)} 分钟`,
+      })
+      await mirrorOrder({ position: { key: trade.key, label: trade.label, lastPrice: trade.exit }, side: trade.side === 'long' ? 'SELL' : 'BUY', qty: trade.qty, reduceOnly: true, reason: 'deadline' })
+      void pushTradeNotice(trade)
+    }
+  }
+
+  let summary = paper.summarise(current, marks)
+  summary.book = describeBook(current, marks, {
+    equity: summary.equity,
+    perp: { ...PERP_DEFAULTS, ...(config.sizing ?? {}) },
+    leverage: Number(config.margin?.leverage ?? 1),
+  })
+
+  // ---- risk monitor: negative pain and positive give-back -----------------
+  const fundingByKey = {}
+  const premiumByKey = {}
+  for (const item of instruments) {
+    if (item.extras?.fundingApr !== undefined) fundingByKey[item.key] = item.extras.fundingApr
+    if (item.extras?.premiumBps !== undefined) premiumByKey[item.key] = item.extras.premiumBps
+  }
+  risk = assessRisk({ instruments, summary, session: sessionBefore, config, extras: { fundingByKey, premiumByKey } })
+  if (live) {
+    const act = riskReaction(risk)
+    // De-risking and locking only make sense once; repeat the same cut every tick
+    // and the book is drained in a few minutes. Cooldown per action kind.
+    const cooling = (act.kind === 'derisk' || act.kind === 'lock')
+      && Date.now() - riskActionAt < RISK_COOLDOWN_MS
+    if (act.kind !== 'none' && !cooling) {
+      logEvent({ kind: 'risk', action: act.kind, status: risk.group, note: risk.summary, reason: act.reason })
+    }
+    if ((act.kind === 'derisk' || act.kind === 'lock') && !cooling) {
+      const targets = risk.triggers.filter(item => item.key)
+      const keys = act.kind === 'lock'
+        ? (summary.openPositions ?? []).filter(position => position.unrealised > 0).map(position => position.key)
+        : targets.length ? targets.map(item => item.key) : (summary.openPositions ?? []).map(position => position.key)
+      let touched = 0
+      for (const key of keys) {
+        const price = marks[key] ?? current.positions[key]?.lastPrice ?? current.positions[key]?.entry
+        const trade = paper.closeInstrument(current, key, price, act.kind === 'lock' ? 'risk-lock' : 'risk-derisk', {
+          fees: config.fees,
+          portion: act.portion ?? 0.5,
+        })
+        if (!trade) continue
+        touched += 1
+        paper.saveState(current)
+        logEvent({ kind: 'trade', action: 'close', key, label: trade.label, side: trade.side, qty: trade.qty, price: trade.exit, pnl: trade.pnl, fee: trade.fee, funding: trade.funding, status: 'filled', venue: venueLabel(), reason: trade.reason, note: `风险处置 · 平 ${Math.round((act.portion ?? 0.5) * 100)}%` })
+        await mirrorOrder({ position: { key, label: trade.label, lastPrice: trade.exit }, side: trade.side === 'long' ? 'SELL' : 'BUY', qty: trade.qty, reduceOnly: true, reason: trade.reason })
+      }
+      if (touched) riskActionAt = Date.now()
+      summary = paper.summarise(current, marks)
+    }
+    if (act.kind === 'freeze') {
+      frozenUntil = Math.max(frozenUntil, Date.now() + FREEZE_MS)
+      logEvent({
+        kind: 'risk',
+        action: 'freeze',
+        status: risk.group,
+        note: `${risk.summary} · 暂停开新仓 ${Math.round(FREEZE_MS / 60000)} 分钟，持仓照常按止损/目标退出`,
+        reason: act.reason,
+      })
+    }
+    if (act.kind === 'stop') {
+      // Extreme mode is for collecting data: a multi-signal risk read degrades to
+      // a freeze instead of switching the machine off. Only time (or the hand)
+      // ends that kind of run, which is what the mode promises.
+      if (getSession().extreme) {
+        frozenUntil = Math.max(frozenUntil, Date.now() + FREEZE_MS)
+        logEvent({
+          kind: 'risk',
+          action: 'freeze',
+          status: risk.group,
+          note: `极端模式：不因风险停机 · ${risk.summary} · 暂停开新仓 ${Math.round(FREEZE_MS / 60000)} 分钟`,
+          reason: act.reason,
+        })
+      } else {
+        const stopped = stopSession(act.reason ?? 'risk', summary.equity)
+        logEvent({ kind: 'session', action: 'stop', status: stopped.reason, note: `风险停止 · ${risk.summary} · 权益 ${Math.round(summary.equity)} U` })
+      }
+    }
+  }
+
+  let session = getSession()
+  const fresh = session.review && session.review.sessionStartedAt && session.review.sessionStartedAt === session.startedAt
+  let review = fresh ? session.review : null
+  if (live && session.status === 'running') {
+    const outcome = markEquity(summary.equity)
+    session = outcome.session ?? getSession()
+    if (outcome.stopped) {
+      if (config.exitPolicy?.onStop === 'close' && Object.keys(current.positions).length) {
+        await closeEverything(current, marks, config, `session-stop:${outcome.reason}`, Date.now())
+        summary = paper.summarise(current, marks)
+      }
+      review = buildReview({ session, summary, events, instruments })
+      saveReview(review)
+      session = getSession()
+      logEvent({ kind: 'session', action: 'stop', status: outcome.reason, note: `权益 ${Math.round(summary.equity)} U` })
+      void notify({
+        title: `D-01 会话结束 · ${outcome.reason}`,
+        body: [
+          `本轮 ${Math.round(summary.equity ?? 0)} U`,
+          `${session.goals?.hours ?? '—'} 小时计划 · ${review?.trades ?? 0} 笔 · 胜率 ${review?.winRate ?? '—'}%`,
+          review?.reasonText ?? '',
+        ].join('\n'),
+        kind: 'session-stop',
+        key: `session:${session.startedAt}`,
+      }).catch(() => null)
+    }
+  } else if (session.status === 'stopped' && !session.review) {
+    review = buildReview({ session, summary, events, instruments })
+    saveReview(review)
+    session = getSession()
+  }
+
+  // Entries opened after this run started, taken from the book itself. Used to
+  // repair `opens` for runs that predate the counting fix (or that lost a tick):
+  // safe to do only while nothing has closed yet, otherwise closes shift it.
+  if (session.status === 'running' && (session.trades ?? 0) === 0 && session.startedAt) {
+    const liveOpen = (summary.openPositions ?? []).filter(position => Number(position.openedAt ?? 0) >= session.startedAt).length
+    if (liveOpen > (session.opens ?? 0)) session = syncOpens(liveOpen)
+  }
+
+  const progress = progressOf(session, summary.equity)
+  // A stopped run can keep its positions (exitPolicy.onStop = 'keep'), so the
+  // position count may include books this run never opened. Report that split
+  // instead of letting "Opened 0 / Positions 2" look like a broken counter.
+  // progressOf returns null for idle/stopped sessions — only annotate a live run.
+  if (progress) {
+    progress.inherited = session.startedAt
+      ? (summary.openPositions ?? []).filter(position => Number(position.openedAt ?? 0) < session.startedAt).length
+      : 0
+  }
+
+  // ---- the brain: only while a run is live, at most once per interval ------
+  // This is the passive trigger: nothing is asked before a run starts or after
+  // it stops, and the call is fired in the background so a slow model never
+  // delays stop-loss checks. The verdict is applied by the next tick.
+  if (live && brainReady(config) && brainDue(llmState, config) && !brainBusy) {
+    brainBusy = true
+    llmState.lastAt = Date.now()
+    llmState.asked += 1
+    llmState.calls = llmState.calls.filter(stamp => Date.now() - stamp < 3600000).concat(llmState.lastAt)
+    const context = { instruments, summary, session, progress, risk, last: llmState.last, config, reason: 'interval' }
+    void brainConsult(context)
+      .then(answer => {
+        if (answer.ok) {
+          llmState.last = answer
+          llmState.error = null
+          const bits = [`${answer.stance} ${Math.round(answer.conviction * 100)}%`]
+          if (answer.gateTweak) bits.push(`门槛 ${answer.gateTweak > 0 ? '+' : ''}${Math.round(answer.gateTweak * 100)}%`)
+          if (answer.trailBias !== 'keep') bits.push(answer.trailBias === 'tighten' ? '止损收紧' : '止损放宽')
+          if (answer.riskPosture === 'freeze' && Date.now() >= brainFrozenUntil) {
+            brainFrozenUntil = Date.now() + BRAIN_FREEZE_MS
+            bits.push(`暂停开新仓 ${Math.round(BRAIN_FREEZE_MS / 60000)} 分钟`)
+          }
+          logEvent({ kind: 'llm', action: 'decide', status: 'ok', note: `${bits.join(' · ')}${answer.tape ? ` · ${answer.tape}` : ''}`, latencyMs: answer.latencyMs })
+        } else {
+          llmState.error = answer.error
+          logEvent({ kind: 'llm', action: 'decide', status: 'error', note: String(answer.error).slice(0, 160) })
+        }
+      })
+      .catch(error => {
+        llmState.error = String(error?.message ?? error)
+      })
+      .finally(() => {
+        brainBusy = false
+      })
+  }
+
+  // Archive every tick: equity marks plus a rolling session snapshot, so the
+  // history survives a crash and later strategy work has real raw material.
+  // Equity marks only accumulate while a run is live; a stopped run would
+  // otherwise write the same flat line forever.
+  const openKeys = Object.keys(current.positions ?? {})
+  const exposure = Object.values(current.positions ?? {}).reduce((sum, position) => {
+    const price = position.lastPrice ?? position.entry ?? 0
+    return sum + Math.abs((position.qty ?? 0) * price)
+  }, 0)
+  if (session.status === 'running') {
+    archiveEquity({
+      ts: Date.now(),
+      equity: Number((summary.equity ?? 0).toFixed(2)),
+      pnl: Number((summary.pnl ?? 0).toFixed(2)),
+      pnlPct: summary.pnlPct ?? null,
+      open: openKeys.length,
+      exposure: Number(exposure.toFixed(2)),
+      running: true,
+    })
+  }
+  recordSession({
+    session,
+    review,
+    summary,
+    curve: summary.curve,
+    instruments,
+    events,
+  })
+  const byMarket = {}
+  for (const item of instruments) {
+    const bucket = byMarket[item.market] ?? { count: 0, long: 0, short: 0, flat: 0, avgConviction: 0 }
+    bucket.count += 1
+    bucket[item.signal.direction] += 1
+    bucket.avgConviction += item.signal.conviction
+    byMarket[item.market] = bucket
+  }
+  for (const bucket of Object.values(byMarket)) {
+    bucket.avgConviction = Number((bucket.avgConviction / Math.max(1, bucket.count)).toFixed(3))
+  }
+  const totalMs = Number(((globalThis.performance?.now?.() ?? Date.now()) - startedAt).toFixed(0))
+  const sortedByLatency = [...instruments].sort((a, b) => (b.latency?.totalMs ?? 0) - (a.latency?.totalMs ?? 0))
+  const slowest = sortedByLatency[0] ?? null
+  lastSnapshot = {
+    ts: Date.now(),
+    instruments,
+    failures,
+    // Series served from the disk cache instead of a live upstream. The panel
+    // shows this so "board is old" never looks like "board is empty".
+    dataNotes: bars.staleSources(),
+    byMarket,
+    stats: summary,
+    events,
+    catalog: catalog(),
+    universeSize: defs.length,
+    universe: (defs.length ? defs : UNIVERSE).map(def => ({ key: def.key, label: def.label, zh: def.zh, market: def.market, kind: def.kind, active: active.includes(def.key) })),
+    library: UNIVERSE.map(def => ({ key: def.key, label: def.label, zh: def.zh, market: def.market })),
+    timing: {
+      totalMs,
+      avgMs: instruments.length
+        ? Number((instruments.reduce((sum, item) => sum + (item.latency?.totalMs ?? 0), 0) / instruments.length).toFixed(0))
+        : null,
+      slowest: slowest ? { key: slowest.key, label: slowest.label, ms: slowest.latency?.totalMs ?? null } : null,
+    },
+    user: { count: user.list.length, error: user.error ?? null, errors: user.errors ?? [], dir: user.dir ?? null },
+    strategies: {
+      disabled: config.strategies?.disabled ?? [],
+      weights: config.strategies?.weights ?? {},
+      custom: (user.list ?? []).map(rule => ({
+        id: rule.id,
+        name: rule.name,
+        explain: rule.explain,
+        family: rule.family,
+        weight: rule.weight,
+        enabled: rule.enabled !== false,
+        file: rule.file ?? null,
+      })),
+      errors: user.errors ?? [],
+      dir: user.dir ?? null,
+    },
+    frozen: Date.now() < frozenUntil || Date.now() < brainFrozenUntil,
+    frozenUntil: Math.max(Date.now() < frozenUntil ? frozenUntil : 0, Date.now() < brainFrozenUntil ? brainFrozenUntil : 0) || null,
+    frozenBy: Date.now() < frozenUntil ? 'risk' : Date.now() < brainFrozenUntil ? 'brain' : null,
+    venue: venueInfo(),
+    config: publicConfig(),
+    risk,
+    decision: summarizeDecision({
+      instruments,
+      summary,
+      risk,
+      brain: { enabled: Boolean(config.llm?.enabled), last: llmState.last },
+      config,
+    }),
+    llm: {
+      enabled: Boolean(config.llm?.enabled),
+      ready: brainReady(config),
+      intervalMin: config.llm?.intervalMin ?? 15,
+      style: config.llm?.style ?? 'balanced',
+      allowGate: config.llm?.allowGate !== false,
+      allowFreeze: config.llm?.allowFreeze !== false,
+      allowTrail: config.llm?.allowTrail !== false,
+      maxCallsPerHour: config.llm?.maxCallsPerHour ?? 6,
+      callsLastHour: llmState.calls.filter(stamp => Date.now() - stamp < 3600000).length,
+      asked: llmState.asked,
+      busy: brainBusy,
+      nextAt: llmState.lastAt ? llmState.lastAt + Math.max(1, Number(config.llm?.intervalMin) || 15) * 60000 : null,
+      last: llmState.last,
+      error: llmState.error,
+    },
+    session,
+    progress,
+    review,
+  }
+  lastError = null
+  return lastSnapshot
+}
+
+export function lastGood() {
+  return lastSnapshot
+}
+
+/**
+ * Ask the brain right now, outside the interval. Used by the "ask once" button;
+ * the answer is stored like an interval answer, so the next tick applies it.
+ */
+export async function askBrainNow(reason = 'manual') {
+  const config = loadConfig()
+  if (!brainReady(config)) return { ok: false, error: '盘面大脑没启动：设置 → 盘面大脑，先打开开关并填入 Key' }
+  const snapshot = lastSnapshot
+  if (!snapshot) return { ok: false, error: '还没有盘面快照，先刷新一次' }
+  if (brainBusy) return { ok: false, error: '上一次判断还在跑（推理模型通常要 1–2 分钟），等它回来再问' }
+  brainBusy = true
+  let answer = null
+  try {
+    answer = await brainConsult({
+      instruments: snapshot.instruments ?? [],
+      summary: snapshot.stats ?? null,
+      session: snapshot.session ?? null,
+      progress: snapshot.progress ?? null,
+      risk: snapshot.risk ?? null,
+      last: llmState.last,
+      config,
+      reason,
+    })
+  } finally {
+    brainBusy = false
+  }
+  llmState.lastAt = Date.now()
+  llmState.asked += 1
+  llmState.calls = llmState.calls.filter(stamp => Date.now() - stamp < 3600000).concat(llmState.lastAt)
+  if (answer.ok) {
+    llmState.last = answer
+    llmState.error = null
+    if (answer.riskPosture === 'freeze' && Date.now() >= brainFrozenUntil) brainFrozenUntil = Date.now() + BRAIN_FREEZE_MS
+    logEvent({ kind: 'llm', action: 'decide', status: 'ok', note: `手动 · ${answer.stance} ${Math.round(answer.conviction * 100)}%${answer.tape ? ` · ${answer.tape}` : ''}`, latencyMs: answer.latencyMs })
+  } else {
+    llmState.error = answer.error
+    logEvent({ kind: 'llm', action: 'decide', status: 'error', note: `手动 · ${String(answer.error).slice(0, 140)}` })
+  }
+  return answer
+}
+
+export function setError(error) {
+  lastError = String(error?.message ?? error)
+}
+
+export function errorOf() {
+  return lastError
+}
+
+/** Regime of a single instrument, for the routing layer. */
+export async function regimeOf(key) {
+  const def = defOf(key)
+  if (!def) throw new Error(`unknown instrument ${key}`)
+  const deriv = await derivatives().catch(() => ({ funding: new Map(), ratio: new Map(), premium: new Map() }))
+  return evaluate(def, deriv)
+}
+
+export function catalogOf() {
+  return catalog()
+}
+
+/**
+ * A run must outlive the process that happened to host it.
+ *
+ * Refreshing the panel, reloading the plugin row or restarting the app all
+ * rebuild the runtime, which used to come back with an empty tick pipeline and
+ * a stopped session while the UI still said running. The intent now lives in
+ * session.json (`desired`), so boot puts the machine back the way the user left
+ * it, and only an explicit stop (or a hit goal) leaves it stopped.
+ */
+export function resumeIfNeeded(reason = 'runtime-restart') {
+  const session = getSession()
+  if (session.desired !== 'running' || session.status === 'running') {
+    return { resumed: false, session }
+  }
+  const paperState = paper.loadState()
+  const equity = paperState?.equity ?? session.baselineEquity ?? null
+  const result = resumeSession(reason, equity)
+  if (!result.ok) return { resumed: false, session: result.session }
+  logEvent({
+    kind: 'session',
+    action: 'resume',
+    status: reason,
+    note: `运行状态已恢复 · 第 ${result.session.resumeCount ?? 1} 次重连 · 权益 ${equity == null ? '—' : Math.round(equity)} U`,
+  })
+  return { resumed: true, session: result.session }
+}
+
+const AUTO_RESUME_ENABLED = process.env.D01_AUTO_RESUME !== '0'
+if (AUTO_RESUME_ENABLED) {
+  const boot = setTimeout(() => {
+    try {
+      resumeIfNeeded('runtime-restart')
+    } catch {
+      // A failed recovery must never take the runtime down; the next tick retries.
+    }
+  }, 1500)
+  if (typeof boot.unref === 'function') boot.unref()
+}

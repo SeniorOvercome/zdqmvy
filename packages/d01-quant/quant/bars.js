@@ -1,0 +1,313 @@
+/**
+ * Unified bar loader for the quant engine.
+ *
+ * Four markets, one shape: [[ts, open, high, low, close, volume], …] ascending.
+ * Everything goes through net.js so a blocked direct route falls back to the
+ * local proxy, and through net.cached so a 60s tick never re-downloads history.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { cached, emJson, json } from '../net.js'
+import { stateDir } from './paths.js'
+
+/**
+ * Last-good bar cache.
+ *
+ * A quant run must not die because one upstream answers 451 (geo block), 429 or
+ * times out. Every successful fetch is mirrored to disk; when the network says
+ * no, the engine is handed the last bars it actually saw and the degradation is
+ * recorded in `staleSources()` so the panel and the health route can say out loud
+ * that these numbers are old instead of showing an empty board.
+ */
+const BAR_CACHE_DIR = join(stateDir(), 'cache', 'bars')
+const LAST_GOOD_MAX_ROWS = 3000
+const stale = new Map()
+
+function cacheFile(key) {
+  const slug = String(key).replace(/[^a-z0-9._-]+/gi, '_').slice(0, 120)
+  return join(BAR_CACHE_DIR, `${slug}.json`)
+}
+
+function remember(key, rows) {
+  try {
+    if (!existsSync(BAR_CACHE_DIR)) mkdirSync(BAR_CACHE_DIR, { recursive: true })
+    const file = cacheFile(key)
+    const tmp = `${file}.tmp`
+    writeFileSync(tmp, JSON.stringify({ key, savedAt: Date.now(), rows: rows.slice(-LAST_GOOD_MAX_ROWS) }))
+    renameSync(tmp, file)
+    stale.delete(key)
+  } catch {
+    // A cache that cannot be written must never fail the fetch that fed it.
+  }
+}
+
+function recall(key) {
+  try {
+    const file = cacheFile(key)
+    if (!existsSync(file)) return null
+    const payload = JSON.parse(readFileSync(file, 'utf8'))
+    if (!Array.isArray(payload?.rows) || !payload.rows.length) return null
+    return { rows: payload.rows, savedAt: payload.savedAt ?? null }
+  } catch {
+    return null
+  }
+}
+
+/** Success mirrors to disk; failure falls back to the last mirrored answer. */
+async function withLastGood(key, loader) {
+  try {
+    const rows = await loader()
+    if (Array.isArray(rows) && rows.length) {
+      remember(key, rows)
+      return rows
+    }
+    throw new Error('empty bars')
+  } catch (error) {
+    const good = recall(key)
+    if (good) {
+      stale.set(key, { at: Date.now(), savedAt: good.savedAt, error: String(error?.message ?? error).slice(0, 160) })
+      return good.rows
+    }
+    throw error
+  }
+}
+
+/**
+ * US equity bars when the perp venue is geo-blocked.
+ *
+ * fapi carries the TradFi perps (NVDAUSDT, SPYUSDT …) but answers 451 from a
+ * restricted network, and the proxy exit here is blocked too. Tencent's public
+ * US kline endpoint still serves the underlying equity, daily only. Daily data
+ * is exact for the 1d slot; for the 1h slot it is a *degraded* stand-in, so the
+ * timeframe is recorded in `degradedSources()` instead of being passed off as
+ * hourly.
+ */
+const CRYPTO_BASES = new Set([
+  'BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'AVAX', 'LINK', 'DOT',
+  'LTC', 'BCH', 'TRX', 'TON', 'SUI', 'APT', 'ARB', 'OP', 'NEAR', 'FIL',
+])
+
+const US_EQUITY = {
+  NVDA: 'OQ', TSLA: 'OQ', META: 'OQ', AAPL: 'OQ', MSFT: 'OQ', AMZN: 'OQ',
+  GOOGL: 'OQ', AVGO: 'OQ', COIN: 'OQ', MSTR: 'OQ', QQQ: 'OQ',
+  SPY: 'AM', DIA: 'AM', IWM: 'AM', VTI: 'AM',
+}
+const TENCENT_US = 'https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get'
+const degraded = new Map()
+
+function baseAsset(symbol) {
+  return String(symbol).replace(/USDT$/, '')
+}
+
+export async function usEquityDaily(symbol, limit = 260) {
+  const base = baseAsset(symbol)
+  const marks = [...new Set([US_EQUITY[base], 'OQ', 'AM', 'N'].filter(Boolean))]
+  const key = `q.bars.us.${base}.${limit}`
+  return cached(key, 120000, () => withLastGood(key, async () => {
+    let lastError = null
+    for (const mark of marks) {
+      try {
+        const payload = await json(`${TENCENT_US}?param=us${base}.${mark},day,,,${Math.min(640, limit)},qfq`, { timeout: 12000 })
+        const node = payload?.data?.[`us${base}.${mark}`]
+        const rows = node?.qfqday ?? node?.day
+        if (!Array.isArray(rows) || rows.length < 5) throw new Error(`tencent us ${base}.${mark} empty`)
+        return rows.map(row => {
+          const [day, open, close, high, low, volume] = row
+          const at = Date.parse(`${day}T00:00:00-05:00`)
+          return [at, num(open), num(high), num(low), num(close), num(volume)]
+        }).filter(row => row[1] !== null && row[4] !== null)
+      } catch (error) {
+        lastError = error
+      }
+    }
+    throw lastError ?? new Error(`no US source for ${base}`)
+  }))
+}
+
+/** Which series are being served from the disk cache right now, and why. */
+export function staleSources() {
+  const cachedRows = [...stale.entries()].map(([key, info]) => ({
+    kind: 'cache',
+    key,
+    reason: info.error,
+    savedAt: info.savedAt,
+    ageMs: info.savedAt ? Date.now() - info.savedAt : null,
+  }))
+  const degradedRows = [...degraded.entries()].map(([key, info]) => ({
+    kind: 'degraded',
+    key,
+    reason: info.reason,
+    savedAt: info.at ?? null,
+    ageMs: info.at ? Date.now() - info.at : null,
+  }))
+  return [...cachedRows, ...degradedRows]
+}
+
+export function clearDegraded() {
+  degraded.clear()
+}
+
+const VISION = 'https://data-api.binance.vision'
+const FAPI = 'https://fapi.binance.com'
+const EM_KLINE = 'https://push2his.eastmoney.com/api/qt/stock/kline/get'
+
+const num = value => {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+const shape = row => [num(row[0]), num(row[1]), num(row[2]), num(row[3]), num(row[4]), num(row[5] ?? 0)]
+
+/** Binance error bodies arrive as JSON with a non-2xx status; keep the message short. */
+function binanceRows(raw) {
+  if (!Array.isArray(raw)) {
+    const message = raw && typeof raw === 'object' ? `${raw.code ?? ''} ${raw.msg ?? ''}`.trim() : 'unexpected payload'
+    throw new Error(`binance klines failed: ${message || 'unknown'}`)
+  }
+  return raw.map(shape).filter(row => row[0] !== null && row[4] !== null)
+}
+
+async function binancePage(base, symbol, interval, limit, endTime) {
+  const url = `${base}/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${Math.min(1000, limit)}`
+    + (endTime ? `&endTime=${endTime}` : '')
+  const rows = binanceRows(await json(url, { timeout: 15000, useProxy: base === FAPI }))
+  return rows
+}
+
+/** Spot crypto (BTC, ETH): the vision mirror needs no proxy and serves 1000 bars per call. */
+export async function cryptoBars(symbol, interval = '1h', limit = 500) {
+  const key = `q.bars.spot.${symbol}.${interval}.${limit}`
+  return cached(key, 60000, () => withLastGood(key, async () => {
+    const out = []
+    let endTime = null
+    while (out.length < limit) {
+      const page = await binancePage(VISION, symbol, interval, Math.min(1000, limit - out.length), endTime)
+      if (!page.length) break
+      out.unshift(...page)
+      if (page.length < 200) break
+      endTime = page[0][0] - 1
+    }
+    return out.slice(-limit)
+  }))
+}
+
+/** USDⓈ-M perpetual (crypto or TradFi equity): needs the proxy in restricted regions. */
+export async function perpBars(symbol, interval = '1h', limit = 400) {
+  const key = `q.bars.perp.${symbol}.${interval}.${limit}`
+  return cached(key, 60000, () => withLastGood(key, async () => {
+    const page = async (base, useProxy, perCall) => {
+      const out = []
+      let endTime = null
+      while (out.length < limit) {
+        const path = base === FAPI
+          ? `${base}/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${Math.min(perCall, limit - out.length)}`
+          : `${base}/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${Math.min(perCall, limit - out.length)}`
+        const url = path + (endTime ? `&endTime=${endTime}` : '')
+        const rows = binanceRows(await json(url, { timeout: 15000, useProxy }))
+        if (!rows.length) break
+        out.unshift(...rows)
+        if (rows.length < 200) break
+        endTime = rows[0][0] - 1
+      }
+      return out.slice(-limit)
+    }
+    try {
+      return await page(FAPI, true, 1500)
+    } catch (error) {
+      // A geo block on fapi is the common failure; the spot mirror of the same
+      // symbol carries the same tape for crypto, so try it before the disk cache.
+      if (/USDT$/.test(symbol)) {
+        try {
+          return await page(VISION, false, 1000)
+        } catch {
+          // crypto mirror miss; an equity name may still be reachable below
+        }
+      }
+      // Anything that is not a crypto pair is treated as a US equity: the
+      // perp venue carries TradFi names under the same USDT suffix, and the
+      // public equity endpoint knows the ones this build has never seen.
+      const base = baseAsset(symbol)
+      if (!CRYPTO_BASES.has(base)) {
+        try {
+          const rows = await usEquityDaily(symbol, interval === '1d' ? 260 : 320)
+          if (rows.length >= 5) {
+            if (interval !== '1d') {
+              degraded.set(key, { at: Date.now(), reason: `美股永续源被区域限制（fapi 451），改用腾讯日线代替 ${interval}` })
+            }
+            return rows
+          }
+        } catch {
+          // not an equity either; fall through to the original error
+        }
+      }
+      throw error
+    }
+  }))
+}
+
+/**
+ * A-share bars. Sina serves a clean JSON array (no Referer needed) for both
+ * stocks and indices; Eastmoney is kept as a fallback because it occasionally
+ * hangs up on the kline host from this network.
+ *   secid → sina symbol:  1.600519 → sh600519,  0.000001 → sz000001
+ */
+export async function ashareBars(secid, limit = 400, klt = 101) {
+  const key = `q.bars.cn.${secid}.${klt}.${limit}`
+  return cached(key, 120000, () => withLastGood(key, async () => {
+    const [market, code] = String(secid).split('.')
+    const sinaSymbol = `${market === '1' ? 'sh' : 'sz'}${String(code).padStart(6, '0')}`
+    const scale = { 101: 240, 102: 240, 60: 60, 30: 30, 15: 15, 5: 5 }[klt] ?? 240
+    try {
+      const rows = await json(
+        `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData`
+        + `?symbol=${sinaSymbol}&scale=${scale}&ma=no&datalen=${Math.min(1023, limit)}`,
+        { timeout: 12000 },
+      )
+      const shaped = (Array.isArray(rows) ? rows : []).map(row => {
+        const stamp = String(row.day)
+        const at = Date.parse(stamp.length > 10 ? `${stamp.replace(' ', 'T')}+08:00` : `${stamp}T00:00:00+08:00`)
+        return [at, num(row.open), num(row.high), num(row.low), num(row.close), num(row.volume)]
+      }).filter(row => row[1] !== null && row[4] !== null)
+      if (shaped.length >= 20) return shaped
+    } catch {
+      // fall through to Eastmoney
+    }
+    const url = `${EM_KLINE}?secid=${secid}&klt=${klt}&fqt=1&lmt=${limit}&end=20500101`
+      + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57'
+    let lastError = null
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const payload = await emJson(url, { timeout: 12000 })
+        const rows = payload?.data?.klines
+        if (!Array.isArray(rows)) throw new Error(`eastmoney kline rc=${payload?.rc}`)
+        return rows.map(line => {
+          const [ts, open, close, high, low, volume] = String(line).split(',')
+          const at = Date.parse(`${ts}T00:00:00+08:00`)
+          return [at, num(open), num(high), num(low), num(close), num(volume)]
+        }).filter(row => row[1] !== null && row[4] !== null)
+      } catch (error) {
+        lastError = error
+        await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)))
+      }
+    }
+    throw lastError ?? new Error('eastmoney kline failed')
+  }))
+}
+
+/** Contract metadata (tick size is irrelevant here, but the label and sector are not). */
+export async function perpMeta(symbol) {
+  return cached('q.perp.meta', 600000, async () => {
+    const payload = await json(`${FAPI}/fapi/v1/exchangeInfo`, { timeout: 20000, useProxy: true })
+    const map = new Map()
+    for (const item of payload?.symbols ?? []) {
+      if (item.contractType !== 'TRADIFI_PERPETUAL' && item.contractType !== 'PERPETUAL') continue
+      map.set(item.symbol, {
+        symbol: item.symbol,
+        base: item.baseAsset,
+        type: item.contractType,
+        quote: item.quoteAsset,
+      })
+    }
+    return map
+  })
+}

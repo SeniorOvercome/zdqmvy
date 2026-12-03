@@ -1,0 +1,82 @@
+{
+  "name": "d01-suite",
+  "version": "2.8.1",
+  "private": true,
+  "type": "module",
+  "icon": "./icon.svg",
+  "description": "D-01 · 行情与量化驾驶舱：双屏合一的市场看板（A股/币圈/合约）+ 纪律化量化执行 + AI 盘面大脑 + AI 接管（26 工具 MCP 控制面）+ 研究实验室，零依赖、本地优先。Dual-screen market + quant cockpit with an AI brain and an agent-takeover control plane.",
+  "license": "MIT",
+  "author": {
+    "name": "AeolusJack",
+    "url": "https://github.com/AeolusJack"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AeolusJack/d01-suite.git"
+  },
+  "homepage": "https://github.com/AeolusJack/d01-suite#readme",
+  "bugs": {
+    "url": "https://github.com/AeolusJack/d01-suite/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "a-shares",
+    "crypto",
+    "perps",
+    "market-data",
+    "quant",
+    "trading",
+    "cockpit",
+    "ai-brain",
+    "mcp",
+    "agent-control",
+    "backtest",
+    "okx",
+    "binance"
+  ],
+  "scripts": {
+    "build": "node scripts/bundle-client.mjs",
+    "check": "node scripts/bundle-client.mjs --check && node --check client.js && node --check packages/market-radar/index.js && node --check packages/d01-quant/index.js",
+    "test": "node --test \"tests/*.test.mjs\""
+  },
+  "exports": {
+    ".": "./host.js",
+    "./market-radar": "./packages/market-radar/index.js",
+    "./quant": "./packages/d01-quant/index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "host.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "packages",
+    "docs",
+    "scripts/bundle-client.mjs",
+    "README.md",
+    "README.en.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  },
+  "d01Suite": {
+    "notes": "双屏驾驶舱（行情+量化可拖分屏）· AI 盘面大脑只拧旋钮 · AI 接管（26 工具 MCP + 人类批准的控制租约）· 研究实验室（正反向影子对比/参数扫描）· 纪律执行（自动停机+复盘）· 移动止损 · 插拔式策略库 · 真实成本核算 · 数据可信度（多源兜底+熔断）· 零依赖本地优先。"
+  }
+}

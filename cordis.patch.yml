@@ -1,0 +1,25 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+# D-01 suite bundle layer: one package, three plugin rows.
+#
+# Rows resolve through this package's own `exports` (the loader resolves a row
+# name inside the profile's node_modules), so one install brings both panels:
+#
+#   d01-suite              →  host.js                      (browser row: mounts ./client.js)
+#   d01-suite/market-radar →  packages/market-radar/index.js  (面板「D-01 行情」)
+#   d01-suite/quant        →  packages/d01-quant/index.js     (面板「D-01 量化」)
+#
+# The bare `d01-suite` row is not optional: DSH attaches a browser entry to the
+# package its row names by bare specifier, and subpath rows contribute no client
+# entry. Because a client entry is keyed by package name there is exactly one
+# browser artifact per package, so both panels are mounted from ./client.js.
+# Regenerate it with: node scripts/bundle-client.mjs
+- insert:
+    - id: d01-suite
+      name: d01-suite
+      config: {}
+    - id: market-radar
+      name: d01-suite/market-radar
+      config: {}
+    - id: d01-quant
+      name: d01-suite/quant
+      config: {}
